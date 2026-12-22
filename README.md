@@ -3,16 +3,20 @@
 Hosted copy of `ksct.lua` (the Roblox executor key-system cracker + universal payload capture)
 plus a mirror-fallback loader and a synthetic key-gate fieldtest.
 
+**v3: auto-crack is on by default.** You run KSCT, then run the key-gated script with any key —
+the first run flips the deny response in place and lets the loader through, no manual rule needed.
+Manual `KSCT.crack(...)` / `KSCT.setAuto(false)` still work.
+
 ## one-liner in the executor
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/<owner>/<repo>/<branch>/ksct.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Rayant639/ksct/main/ksct.lua"))()
 ```
 
 Mirror-fallback variant (raw.githubusercontent → jsDelivr → raw.githack):
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/<owner>/<repo>/<branch>/loader.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Rayant639/ksct/main/loader.lua"))()
 ```
 
 `push.py` writes the live one-liner for your repo to `outputs/ksct/bootstrap.txt`.
@@ -20,7 +24,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/<owner>/<repo>/<branc
 ## repo layout
 
 ```
-ksct.lua                      the toolkit (KSCT v2) — hooks HTTP + loadstring sinks
+ksct.lua                      the toolkit (KSCT v3) — auto-crack + hooks HTTP + loadstring sinks
 loader.lua                    mirror-fallback loader (templated with repo/branch)
 fieldtest/fieldtest_loader.lua synthetic key-gated loader — proves hooks on a real executor
 fieldtest/verify.txt          "false" — the fake verify response
@@ -30,15 +34,31 @@ README.md
 
 ## run order in the executor
 
-1. Paste the one-liner. Expect `[KSCT] status | backend=hookfunction ...` and `armed`.
-2. Fieldtest (optional, proves hooks): run `fieldtest_loader.lua` one-liner.
-   - First run: `HTTP [GET HttpGet] .../verify.txt`, response `false`, `SUGGEST plain spoof -> "true"`, `[fieldtest] invalid key`.
-   - Arm: `KSCT.crack("verify.txt", "true")`, rerun → verify spoofed to `"true"`, payload URL fetched,
-     `CAPTURE #1 ... -> ksct_payload_1.lua`, `[fieldtest] UNLOCKED — payload executed`.
-3. Real target: run the gated loader. Watch `ksct_log.txt`:
-   - `CAPTURE #N -> ksct_payload_N.lua` → `KSCT.runCaptured(N)` runs the unlocked script, loader skipped.
-   - `HTTP [...] https://.../verify...` → `KSCT.crack("<match>", "<body>", "<METHOD>")`, rerun the loader.
+1. Paste the one-liner. Expect `[KSCT] status | spoof=false autoCrack=true ...` and `armed`.
+2. Fieldtest (optional, proves hooks end to end): run `fieldtest_loader.lua` one-liner.
+   - First run, no setup: `HTTP [GET HttpGet] .../verify.txt`, response `false`,
+     `SUGGEST plain spoof -> "true"`, `AUTO-CRACK [GET HttpGet] .../verify.txt | false -> true`,
+     payload URL fetched, `CAPTURE #1 ... -> ksct_payload_1.lua`, `[fieldtest] UNLOCKED — payload executed`.
+   - A second run replays from the auto-installed rule (`SPOOF ...` / no real HTTP call).
+3. Real target: run the gated loader with any key. Watch `ksct_log.txt`:
+   - `AUTO-CRACK ... -> ...` → deny response flipped in place, loader should pass on the same run.
+   - `CAPTURE #N -> ksct_payload_N.lua` → you own the payload: `KSCT.runCaptured(N)` runs it without the loader.
+   - `AUTO-CRACK: response not a recognizable deny` (on a key-ish URL) → response shape unknown;
+     add a manual rule `KSCT.crack("<url match>", "<body>", "<METHOD>")` from the `SUGGEST` line.
    - local gate, nothing HTTP → `KSCT.scanFile("loader.lua")` lists URLs + gate lines.
+   - obfuscated inline interpreter, no sink call → `KSCT.dumpGC(512, 20)`.
+
+## auto-crack rules (what gets flipped)
+
+- plain short body (`<= 64` chars) equal to / containing `false`, `0`, `invalid`, `expired`, `denied`,
+  `failed`, `fail`, `error`, `wrong`, `unauthorized`, `banned`, `disabled`, `blocked` → `"true"`
+- JSON: keys meaning `valid`, `success`, `allow`, `authoriz`, `pass`, `verif`, `active`, `enable`,
+  `premium`, `member`, `whitelist`, `paid`, `licens`, `authentic`, `access` → false/deny string
+  becomes true / `"valid"`
+- JSON: keys meaning `expire`, `ban`, `block`, `disable`, `lock`, `invalid`, `error`, `denied`,
+  `fail` → true/bad string becomes false / `""`
+- JSON: `status`/`state` strings that are deny words → `"valid"`
+- anything else (scripts, already-valid responses, unknown shapes) passes through untouched
 
 ## update workflow
 
