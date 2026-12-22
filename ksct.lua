@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v2 — single-file, observe + crack + capture
+    KeySystem Crack Toolkit (KSCT) v3 — single-file, auto-crack + sink capture
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) or hookmetamethod, request /
@@ -14,10 +14,18 @@
       KEY-SYSTEM CRACK     hooks every HTTP entry point (game:HttpGet,
                            game:HttpGetAsync, HttpService:GetAsync, PostAsync,
                            RequestAsync, request, http_request, syn.request,
-                           http.request). Observe by default: logs method, URL,
-                           body, response size, a response snippet and a JSON
-                           spoof candidate. Spoofing is rule-based:
-                           KSCT.crack(match, body, method?) or KSCT.addRule(...).
+                           http.request). AUTO-CRACK is on by default: every
+                           real HTTP response is checked against the spoof
+                           deriver (plain false/invalid/expired/denied/... up to
+                           64 chars -> "true"; JSON with valid/success/access/
+                           premium... false -> true; expired/banned/locked...
+                           true -> false; status "invalid" -> "valid"). A
+                           flipped body is returned IN PLACE of the real one on
+                           that same call, so the loader passes on the first
+                           run, and a replay rule for the endpoint is installed
+                           automatically. Manual override: KSCT.crack(match,
+                           body, method?). Turn auto off: KSCT.setAuto(false).
+                           Lazy true without a real call: KSCT.setAutoTrue(true).
 
       UNIVERSAL BREAKPOINT hooks every execution sink (loadstring via
                            hookfunction or env reassignment, loadfile, dofile)
@@ -34,8 +42,9 @@ local CONFIG = {
     capturePrefix     = "ksct_payload",
     captureLoadstring = true,
     captureLoadfile   = true,
-    spoof             = false,       -- master switch for response rewriting
-    autoTrue          = false,       -- lazy rule: key-ish URLs -> "true"
+    spoof             = false,       -- master switch for rule-based response rewriting
+    autoCrack         = true,        -- auto-derive + flip invalid key responses in place
+    autoTrue          = false,       -- lazy rule: key-ish URLs -> "true" without a real call
     suggest           = true,        -- log candidate spoof bodies
     snippetLen        = 220,
     autoPatterns      = { "verify", "validate", "checkkey", "check_key", "/key/",
@@ -103,43 +112,100 @@ local function capturePayload(code, chunkname, source)
         wrote and (" -> " .. path) or " (writefile unavailable)"))
 end
 
--- spoof suggestion -----------------------------------------------------------
+-- spoof derivation (auto-crack) -----------------------------------------------
 
-local function flipFalseBooleans(node)
+local NEG_KEY_PATTERNS = { "expire", "ban", "block", "disable", "lock", "invalid", "error", "denied", "fail" }
+local POS_KEY_PATTERNS = { "valid", "success", "allow", "authoriz", "pass", "verif", "active", "enable",
+                           "premium", "member", "whitelist", "paid", "licens", "authentic", "access" }
+local BAD_WORDS = { "false", "0", "invalid", "expired", "denied", "failed", "fail", "error",
+                    "wrong", "unauthorized", "banned", "disabled", "blocked" }
+
+local function classifyKey(key)
+    if type(key) ~= "string" then return nil end
+    key = key:lower()
+    if key == "ok" or key == "pass" then return "pos" end
+    for _, p in ipairs(NEG_KEY_PATTERNS) do
+        if key:find(p, 1, true) then return "neg" end
+    end
+    for _, p in ipairs(POS_KEY_PATTERNS) do
+        if key:find(p, 1, true) then return "pos" end
+    end
+    return nil
+end
+
+local function isBadWord(value)
+    local l = tostring(value):lower()
+    for _, w in ipairs(BAD_WORDS) do
+        if l == w then return true end
+    end
+    return l:find("invalid", 1, true) ~= nil or l:find("expired", 1, true) ~= nil
+        or l:find("denied", 1, true) ~= nil or l:find("unauthorized", 1, true) ~= nil
+        or l:find("wrong", 1, true) ~= nil
+end
+
+local function deriveJsonSpoof(decoded)
     local changed = false
     local function walk(t)
         for k, v in pairs(t) do
             if type(v) == "table" then
                 walk(v)
-            elseif v == false then
-                t[k] = true
-                changed = true
+            else
+                local cls = classifyKey(k)
+                if type(v) == "boolean" then
+                    if cls == "pos" and v == false then
+                        t[k] = true
+                        changed = true
+                    elseif cls == "neg" and v == true then
+                        t[k] = false
+                        changed = true
+                    end
+                elseif type(v) == "string" then
+                    local lv = v:lower()
+                    if cls == "pos" and isBadWord(lv) then
+                        t[k] = "valid"
+                        changed = true
+                    elseif cls == "neg" and isBadWord(lv) then
+                        t[k] = ""
+                        changed = true
+                    elseif (tostring(k):lower() == "status" or tostring(k):lower() == "state") and isBadWord(lv) then
+                        t[k] = "valid"
+                        changed = true
+                    end
+                end
             end
         end
     end
-    if type(node) == "table" then walk(node) end
-    return changed
+    walk(decoded)
+    if not changed then return nil end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(decoded) end)
+    if ok and type(encoded) == "string" then return encoded end
+    return nil
+end
+
+local function deriveSpoof(body)
+    if type(body) ~= "string" then return nil end
+    local trimmed = body:match("^%s*(.-)%s*$")
+    if trimmed == "" then return nil end
+
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(trimmed) end)
+    if ok and type(decoded) == "table" then
+        return deriveJsonSpoof(decoded)
+    end
+
+    local lower = trimmed:lower()
+    -- plain-word responses only: a short status token, never a script body
+    if #trimmed <= 64 and isBadWord(lower) then return "true" end
+    return nil
 end
 
 local function suggestSpoof(body)
     if not CONFIG.suggest or type(body) ~= "string" or body == "" then return end
-    local trimmed = body:match("^%s*(.-)%s*$")
-    if trimmed == "" then return end
-
-    local ok, decoded = pcall(function() return HttpService:JSONDecode(trimmed) end)
-    if ok and type(decoded) == "table" then
-        if flipFalseBooleans(decoded) then
-            local okEnc, encoded = pcall(function() return HttpService:JSONEncode(decoded) end)
-            if okEnc then log("  SUGGEST json spoof -> " .. snippet(encoded, 300)) end
-        end
-        return
-    end
-
-    local lower = trimmed:lower()
-    if lower == "false" or lower == "0" or lower == "invalid" or lower == "invalid key"
-        or lower == "denied" or lower == "expired"
-        or lower:find("invalid", 1, true) or lower:find("expired", 1, true) then
+    local candidate = deriveSpoof(body)
+    if not candidate or candidate == body then return end
+    if candidate == "true" then
         log('  SUGGEST plain spoof -> "true"')
+    else
+        log("  SUGGEST json spoof -> " .. snippet(candidate, 300))
     end
 end
 
@@ -148,7 +214,8 @@ end
 local function findSpoof(url, method)
     local lowerUrl = tostring(url):lower()
     local wantMethod = tostring(method or "GET"):upper()
-    for _, rule in ipairs(CONFIG.rules) do
+    for i = #CONFIG.rules, 1, -1 do
+        local rule = CONFIG.rules[i]
         if rule.match and lowerUrl:find(tostring(rule.match):lower(), 1, true) then
             if (not rule.method) or (tostring(rule.method):upper() == wantMethod) then
                 return rule.body
@@ -192,6 +259,55 @@ local function noteBody(kind, res)
     end
 end
 
+local function matchesAuto(url)
+    local lower = tostring(url):lower()
+    for _, pat in ipairs(CONFIG.autoPatterns) do
+        if lower:find(pat, 1, true) then return true end
+    end
+    return false
+end
+
+-- called after every REAL http response. logs it, then (autoCrack) derives the
+-- flipped "valid" body, installs a replay rule for the endpoint and returns the
+-- spoofed body in place of the real one so the loader passes on the first run.
+-- Applies to every URL: the deriver itself is conservative, so non-gate
+-- responses pass through untouched.
+local function processResponse(kind, url, method, res)
+    method = tostring(method or "GET"):upper()
+    noteBody(kind, res)
+    if not CONFIG.autoCrack then return res end
+
+    local body
+    if type(res) == "string" then
+        body = res
+    elseif type(res) == "table" then
+        body = res.Body or res.body
+    end
+    if type(body) ~= "string" then return res end
+
+    local spoofed = deriveSpoof(body)
+    if not spoofed or spoofed == body then
+        if matchesAuto(url) then
+            log("  AUTO-CRACK: response not a recognizable deny (manual rule: KSCT.crack)")
+        end
+        return res
+    end
+
+    local endpoint = tostring(url):gsub("%?.*$", "")
+    table.insert(CONFIG.rules, { match = endpoint, body = spoofed, method = method, auto = true })
+    CONFIG.spoof = true
+    log(string.format("AUTO-CRACK [%s %s] %s | %s -> %s", method, kind, endpoint,
+        snippet(body, 80), snippet(spoofed, 140)))
+
+    if type(res) == "string" then return spoofed end
+    local copy = {}
+    for k, v in pairs(res) do copy[k] = v end
+    copy.Body = spoofed
+    copy.StatusCode = 200
+    copy.Success = true
+    return copy
+end
+
 -- hook backend detection -----------------------------------------------------
 
 local hookFn, hookMeta
@@ -215,8 +331,7 @@ if hookFn then
                 local spoofed = handleHttp(methodName, url, "GET")
                 if spoofed ~= nil then return spoofed end
                 local res = old(self, url, ...)
-                noteBody(methodName, res)
-                return res
+                return processResponse(methodName, url, "GET", res)
             end)
             if ok and type(old) == "function" then
                 hookedGameHttp = hookedGameHttp + 1
@@ -238,8 +353,7 @@ if hookedGameHttp == 0 and type(hookMeta) == "function" then
                 local spoofed = handleHttp(key, url, "GET")
                 if spoofed ~= nil then return spoofed end
                 local res = value(inst, url, ...)
-                noteBody(key, res)
-                return res
+                return processResponse(key, url, "GET", res)
             end
         end
         return value
@@ -262,8 +376,7 @@ if hookFn then
             local spoofed = handleHttp("HttpService.GetAsync", url, "GET")
             if spoofed ~= nil then return spoofed end
             local res = old(self, url, ...)
-            noteBody("GetAsync", res)
-            return res
+            return processResponse("HttpService.GetAsync", url, "GET", res)
         end)
         if not ok then log("hook GetAsync failed: " .. tostring(old)) end
     end
@@ -277,8 +390,7 @@ if hookFn then
             local spoofed = handleHttp("HttpService.PostAsync", url, "POST")
             if spoofed ~= nil then return spoofed end
             local res = old(self, url, data, ...)
-            noteBody("PostAsync", res)
-            return res
+            return processResponse("HttpService.PostAsync", url, "POST", res)
         end)
         if not ok then log("hook PostAsync failed: " .. tostring(old)) end
     end
@@ -299,8 +411,7 @@ if hookFn then
                 return { StatusCode = 200, Success = true, Body = spoofed, Headers = {} }
             end
             local res = old(self, options, ...)
-            noteBody("RequestAsync", res)
-            return res
+            return processResponse("HttpService.RequestAsync", url, method, res)
         end)
         if not ok then log("hook RequestAsync failed: " .. tostring(old)) end
     end
@@ -323,8 +434,7 @@ local function wrapRequestFunction(container, key, label)
             return { StatusCode = 200, Success = true, Body = spoofed, Headers = {} }
         end
         local res = fn(options)
-        noteBody(label, res)
-        return res
+        return processResponse(label, url, method, res)
     end
     log("wrapped " .. label)
     return true
@@ -498,8 +608,8 @@ env.KSCT = {
 
     status = function()
         local backend = hookFn and "hookfunction" or hookMeta and "hookmetamethod" or "none"
-        log(string.format("status | spoof=%s autoTrue=%s rules=%d captures=%d backend=%s gameHttpHooks=%d",
-            tostring(CONFIG.spoof), tostring(CONFIG.autoTrue), #CONFIG.rules, #captured,
+        log(string.format("status | spoof=%s autoCrack=%s autoTrue=%s rules=%d captures=%d backend=%s gameHttpHooks=%d",
+            tostring(CONFIG.spoof), tostring(CONFIG.autoCrack), tostring(CONFIG.autoTrue), #CONFIG.rules, #captured,
             backend, hookedGameHttp))
     end,
 
@@ -517,6 +627,11 @@ env.KSCT = {
     setSpoof = function(v)
         CONFIG.spoof = v and true or false
         log("spoof=" .. tostring(CONFIG.spoof))
+    end,
+
+    setAuto = function(v)
+        CONFIG.autoCrack = v and true or false
+        log("autoCrack=" .. tostring(CONFIG.autoCrack))
     end,
 
     setAutoTrue = function(v)
@@ -552,4 +667,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed — run the key-gated script now. observe first, then KSCT.crack(match, body).")
+log("armed — run the key-gated script now. autoCrack=" .. tostring(CONFIG.autoCrack)
+    .. "; manual override: KSCT.crack(match, body, method).")
