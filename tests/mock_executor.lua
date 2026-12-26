@@ -147,7 +147,7 @@ end
 
 -- mock state -------------------------------------------------------------------
 
-MOCK = { routes = {}, files = {}, calls = {} }
+MOCK = { routes = {}, files = {}, calls = {}, bodies = {} }
 
 local function routeFor(url)
     MOCK.calls[#MOCK.calls + 1] = url
@@ -263,6 +263,7 @@ local function tableResponse(url)
 end
 genv.request = function(options)
     local url = options.Url or options.url
+    MOCK.bodies[#MOCK.bodies + 1] = { url = url, body = options.Body or options.body }
     return tableResponse(url)
 end
 genv.http_request = genv.request

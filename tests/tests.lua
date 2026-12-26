@@ -258,6 +258,54 @@ check("T28 forced flush posts one synchronous batch", ntfyCalls() == before28 + 
     tostring(ntfyCalls() - before28))
 KSCT.config.telemetryFlushSec = 0.75
 
+-- T29: key memory: a real key seen in a request body is injected into later blank-key bodies
+local kmURL = "https://keymem-auth.test/v1/auth"
+MOCK.routes[kmURL] = { body = '{"ok":true}' }
+local function lastBodyFor(url)
+    for i = #MOCK.bodies, 1, -1 do
+        if MOCK.bodies[i].url == url then return MOCK.bodies[i].body end
+    end
+    return nil
+end
+G.request({ Url = kmURL, Method = "POST", Body = '{"key":"XENITH-AAAAA-BBBBB-CCCCC-DDDDD","hwid":"h1"}' })
+check("T29 real key remembered", KSCT.state().keys == 1, tostring(KSCT.state().keys))
+G.request({ Url = kmURL, Method = "POST", Body = '{"key":"","hwid":"h1"}' })
+local b29 = lastBodyFor(kmURL)
+check("T29 blank JSON key gets the remembered key",
+    type(b29) == "string" and b29:find("XENITH-AAAAA-BBBBB-CCCCC-DDDDD", 1, true) ~= nil, tostring(b29))
+
+-- T30: form-encoded body: learn a new key, inject it into a blank form key
+G.request({ Url = kmURL, Method = "POST", Body = "key=XENITH-EEEEE-FFFFF-GGGGG-HHHHH&hwid=h1" })
+G.request({ Url = kmURL, Method = "POST", Body = "key=&hwid=h1" })
+local b30 = lastBodyFor(kmURL)
+check("T30 form key learned + injected into blank form key",
+    type(b30) == "string" and b30:find("XENITH-EEEEE-FFFFF-GGGGG-HHHHH", 1, true) ~= nil, tostring(b30))
+
+-- T31: memory file written; forget + reload restores rules, templates and keys
+local memPath = KSCT.config.memoryFile
+local memRaw = MOCK.files[memPath]
+local ok31, mem31 = pcall(function() return MOCK.HttpService:JSONDecode(memRaw) end)
+check("T31 memory file holds the remembered key", ok31 and type(mem31) == "table"
+    and type(mem31.keys) == "table" and type(mem31.keys["keymem-auth.test"]) == "table"
+    and mem31.keys["keymem-auth.test"].value == "XENITH-EEEEE-FFFFF-GGGGG-HHHHH",
+    tostring(ok31 and mem31.keys and mem31.keys["keymem-auth.test"] and mem31.keys["keymem-auth.test"].value))
+check("T31 memory file holds auto rules", ok31 and type(mem31.rules) == "table" and #mem31.rules >= 1,
+    tostring(ok31 and mem31.rules and #mem31.rules))
+local savedRules = ok31 and type(mem31.rules) == "table" and #mem31.rules or 0
+KSCT.forget("all")
+check("T31 forget(all) clears rules and keys", KSCT.state().rules == 0 and KSCT.state().keys == 0,
+    KSCT.state().rules .. "/" .. KSCT.state().keys)
+MOCK.files[memPath] = memRaw
+local r31, t31 = KSCT.loadMemory()
+check("T31 loadMemory restores rules and keys from file", r31 >= savedRules and KSCT.state().keys == 1,
+    "rules+" .. tostring(r31) .. " keys=" .. tostring(KSCT.state().keys))
+check("T31 restored key is injected again after reload",
+    (function()
+        G.request({ Url = kmURL, Method = "POST", Body = '{"key":"","hwid":"h1"}' })
+        local b = lastBodyFor(kmURL)
+        return type(b) == "string" and b:find("XENITH-EEEEE-FFFFF-GGGGG-HHHHH", 1, true) ~= nil
+    end)(), tostring(lastBodyFor(kmURL)))
+
 -- summary
 KSCT.status()
 if failures == 0 then

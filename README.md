@@ -32,6 +32,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Rayant639/ksct/main/l
 | key format | server says "invalid format" -> template from message or host -> `fakeKey` regenerated | `KEYFORMAT ...` |
 | keyless window | loader config `api` + `project` -> `GET /v1/public/rotations/<project>` | `ROTATION ...`, `KEYLESS-WINDOW ...` |
 | execution sink | `loadstring`/`loadfile`/`dofile` payloads -> `ksct_payload_N.lua` | `CAPTURE #N ...` |
+| key memory | a real key seen in a request body (JSON or form) is stored per host and injected into later blank-key bodies | `KEY-MEMORY ...` |
+| persistent memory | auto rules, templates, key format and remembered keys saved to `ksct_memory.json`, restored on next run | `MEMORY ...` |
 
 Hooked HTTP entry points: `game:HttpGet`, `game:HttpGetAsync`, `game:HttpPost`,
 `game:HttpPostAsync`, `HttpService:GetAsync`, `HttpService:PostAsync`,
@@ -43,6 +45,13 @@ executor provides it.
 
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
+
+## v4.6 — persistent memory: no more repeating the same cracks
+
+- **key memory**: whenever a request body carries a real key field (`key`, `license_key`, `cdkey`, `serial`, `authkey`, ...) — JSON body or form-encoded — KSCT remembers it per host (`KEY-MEMORY | learned real key for <host> ...`). Later bodies to that host with a blank / placeholder key get the remembered one injected (`KEY-MEMORY | injected remembered key ...`), so a key you typed once keeps working without re-entering it
+- **persistent memory file**: `CONFIG.memoryFile` (`ksct_memory.json`) — the auto-crack rules, the success templates, the learned key format (`fakeKey`) and the remembered keys are written whenever they change (rules, templates, key format, remembered keys) and read back at startup (`MEMORY | restored N rules, M templates, K keys`). On the next run the previously cracked key system is already answered from cache (`SPOOF ...`) without a network round trip
+- knobs: `CONFIG.rememberCracks` (default true, persist rules/templates/key format), `CONFIG.rememberKeys` (default true, key memory), `CONFIG.memoryFile`
+- control surface: `KSCT.saveMemory()`, `KSCT.loadMemory()`, `KSCT.forget("keys")`, `KSCT.forget("all")`; `KSCT.state().keys`
 
 ## v4.5 — batched synchronous telemetry (v4.4 async send could drop lines)
 
@@ -95,7 +104,7 @@ ksct.lua                      the toolkit (KSCT v4), single file, loadstring-hos
 loader.lua                    mirror-fallback loader
 fieldtest/                    real-executor proof: synthetic key-gated loader + fake verify
 tests/mock_executor.lua       offline mock executor (luau CLI) — hookfunction, HttpService, fs
-tests/tests.lua               49 assertions across all four gates + v4.3/v4.4/v4.5 extras
+tests/tests.lua               57 assertions across all four gates + v4.3/v4.4/v4.5/v4.6 extras
 tests/run_tests.py            concatenates mock + ksct + tests, runs luau CLI, exit 0 = ALL PASS
 README.md
 ```
@@ -130,6 +139,10 @@ KSCT.dumpGC(minLen, limit)             -- dump big strings out of the gc (embedd
 KSCT.scan(source, label) / KSCT.scanFile(path)
 KSCT.rotationCheck(api, project)       -- probe /v1/public/rotations/<project> now
 KSCT.setKeyFormat("PREFIX-XXXXX-XXXXX-XXXXX-XXXXX")  -- force a fake-key template
+KSCT.saveMemory()                      -- write rules/templates/fakeKey/keys to ksct_memory.json now
+KSCT.loadMemory()                      -- re-read ksct_memory.json into the live state
+KSCT.forget("keys")                    -- drop remembered keys only (rules/templates stay)
+KSCT.forget("all")                     -- drop rules, templates, remembered keys (fakeKey kept)
 KSCT.config                            -- live CONFIG table (fakeKey, autoPatterns, ...)
 ```
 

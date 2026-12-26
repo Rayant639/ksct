@@ -1,7 +1,7 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.5 — key-gate cracker + payload capture + live telemetry + success templates
-    + multi-format bodies + key-format inference + keyless-window watcher + batched telemetry
+    KeySystem Crack Toolkit (KSCT) v4.6 — key-gate cracker + payload capture + live telemetry + success templates
+    + multi-format bodies + key-format inference + keyless-window watcher + batched telemetry + persistent memory
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -77,6 +77,9 @@ local CONFIG = {
     telemetryUrls     = { "https://ntfy.sh/ksct-de1a391041a7" },
     templateMerge     = true,        -- on a flipped deny, merge missing fields from the last good JSON reply on that endpoint
     maxTemplates      = 64,
+    rememberCracks    = true,        -- persist rules, templates and fakeKey in CONFIG.memoryFile
+    rememberKeys      = true,        -- remember a real key seen in a request body, inject it when a later body's key is blank
+    memoryFile        = "ksct_memory.json",
     rules             = {
         -- { match = "keyapi.example.com/verify", body = "true" },
         -- { match = "/v3/verify", method = "POST", body = '{"valid":true}' },
@@ -388,6 +391,8 @@ end
 
 -- success templates: remember the shape of a good JSON reply per endpoint path ---
 
+local saveMemory   -- forward: assigned in the persistent-memory section at the end
+
 local templates = {}
 local templateCount = 0
 local authMergeSeen = false
@@ -455,11 +460,13 @@ local function rememberTemplate(url, decoded)
     local key = pathKeyOf(url)
     if templates[key] then
         templates[key] = deepCopy(decoded)
+        if saveMemory then saveMemory() end
         return
     end
     if templateCount >= (CONFIG.maxTemplates or 64) then return end
     templates[key] = deepCopy(decoded)
     templateCount = templateCount + 1
+    if saveMemory then saveMemory() end
 end
 
 local function templateFor(url)
@@ -731,6 +738,7 @@ local function useKeyTemplate(tpl, why)
     learnedKeyTemplate = tpl
     CONFIG.fakeKey = generateFromTemplate(tpl)
     log(string.format("KEYFORMAT | template=%s (%s) -> fakeKey=%s", tpl, tostring(why), CONFIG.fakeKey))
+    if saveMemory then saveMemory() end
 end
 
 local function learnKeyFormat(body, url)
@@ -748,6 +756,124 @@ local function learnKeyFormat(body, url)
         tpl = templateFromHost(url)
         if tpl then useKeyTemplate(tpl, "host-derived") end
     end
+end
+
+-- key memory: remember a real key that passed through a request body, and put it
+-- back into later requests to the same host when the key field is blank/placeholder --
+
+local memoryKeys = {}
+
+local function urlHost(url)
+    local h = tostring(url or ""):match("^%a+://([^/:?#]+)") or ""
+    return (h:lower():gsub("^www%.", ""))
+end
+
+local function isKeyField(name)
+    local n = tostring(name):lower()
+    if n == "keyboard" or n == "hotkey" or n == "keycode" or n == "keystrokes" then return false end
+    return n == "key" or n == "licensekey" or n == "license_key" or n == "licence" or n == "licencekey"
+        or n == "license" or n == "cdkey" or n == "cd_key" or n == "serial" or n == "authkey"
+        or n == "accesskey" or n == "access_key" or n == "productkey" or n == "product_key"
+end
+
+local function keyLooksReal(value)
+    return type(value) == "string" and #value >= 6 and value ~= CONFIG.fakeKey
+        and not value:match("^KSCT") and not value:match("^%s*$")
+end
+
+local function keyLooksBlank(value)
+    if value == nil or value == "" or value == CONFIG.fakeKey then return true end
+    return tostring(value):match("^KSCT") ~= nil
+end
+
+local function keyMemoryCount()
+    local n = 0
+    for _ in pairs(memoryKeys) do n = n + 1 end
+    return n
+end
+
+local function keyMemoryLearn(host, field, value, entry)
+    if entry and entry.value == value and entry.field == field then return entry, false end
+    local newEntry = { field = field, value = value, at = os.time() }
+    memoryKeys[host] = newEntry
+    log(string.format("KEY-MEMORY | learned real key for %s (%d chars, field %s)", host, #value, field))
+    if saveMemory then saveMemory() end
+    return newEntry, true
+end
+
+local function keyMemoryRewriteBody(url, body)
+    if not CONFIG.rememberKeys or type(body) ~= "string" or body == "" then return body end
+    local host = urlHost(url)
+    if host == "" then return body end
+    local trimmed = body:match("^%s*(.-)%s*$")
+    if trimmed == "" then return body end
+    local entry = memoryKeys[host]
+
+    -- JSON object body
+    if trimmed:sub(1, 1) == "{" then
+        local ok, decoded = pcall(function() return HttpService:JSONDecode(trimmed) end)
+        if ok and type(decoded) == "table" then
+            local changed, learned = false, false
+            for k, v in pairs(decoded) do
+                if type(k) == "string" and isKeyField(k) then
+                    if keyLooksReal(v) then
+                        entry, learned = keyMemoryLearn(host, k:lower(), v, entry)
+                    elseif keyLooksBlank(v) and entry and entry.value then
+                        decoded[k] = entry.value
+                        changed = true
+                    end
+                end
+            end
+            if changed then
+                local okEnc, encoded = pcall(function() return HttpService:JSONEncode(decoded) end)
+                if okEnc and type(encoded) == "string" then
+                    log(string.format("KEY-MEMORY | injected remembered key into %s body (%s)", host, entry.field))
+                    return encoded
+                end
+            end
+        end
+        return body
+    end
+
+    -- form-encoded body (key=...&x=...)
+    if trimmed:find("=", 1, true) and not trimmed:find("[%s<>{}]") then
+        local parts, changed, learned = {}, false, false
+        for pairStr in (trimmed .. "&"):gmatch("([^&]*)&") do
+            if pairStr ~= "" then
+                local eq = pairStr:find("=", 1, true)
+                local k = eq and pairStr:sub(1, eq - 1) or pairStr
+                local v = eq and pairStr:sub(eq + 1) or ""
+                if eq and isKeyField(k) then
+                    if keyLooksReal(v) then
+                        entry, learned = keyMemoryLearn(host, k:lower(), v, entry)
+                    elseif keyLooksBlank(v) and entry and entry.value then
+                        pairStr = k .. "=" .. entry.value
+                        changed = true
+                    end
+                end
+                parts[#parts + 1] = pairStr
+            end
+        end
+        if changed then
+            log(string.format("KEY-MEMORY | injected remembered key into %s body (%s)", host, entry.field))
+            return table.concat(parts, "&")
+        end
+    end
+    return body
+end
+
+local function keyMemoryRewriteOptions(options)
+    if not CONFIG.rememberKeys or type(options) ~= "table" then return options end
+    local body = options.Body or options.body
+    local newBody = keyMemoryRewriteBody(options.Url or options.url or options.URL, body)
+    if newBody ~= body then
+        local copy = {}
+        for k, v in pairs(options) do copy[k] = v end
+        if copy.Body ~= nil then copy.Body = newBody end
+        if copy.body ~= nil then copy.body = newBody end
+        return copy
+    end
+    return options
 end
 
 local function deriveJsonSpoof(decoded, url)
@@ -978,6 +1104,7 @@ local function processResponse(kind, url, method, res)
     local endpoint = tostring(url):gsub("%?.*$", "")
     table.insert(CONFIG.rules, { match = endpoint, body = spoofed, method = method, auto = true })
     CONFIG.spoof = true
+    if saveMemory then saveMemory() end
     log(string.format("AUTO-CRACK [%s %s] %s | %s -> %s", method, kind, endpoint,
         snippet(body, 80), snippet(spoofed, 140)))
 
@@ -1004,6 +1131,7 @@ local function handleHttpCall(kind, url, method, realCall, tableShape)
             local endpoint = tostring(url):gsub("%?.*$", "")
             table.insert(CONFIG.rules, { match = endpoint, body = "true", method = method, auto = true })
             CONFIG.spoof = true
+            if saveMemory then saveMemory() end
             log(string.format("AUTO-CRACK-ERR [%s %s] %s | %s -> \"true\"", method, kind, endpoint, snippet(res, 100)))
             if tableShape then return makeSpoofResponse("true") end
             return "true"
@@ -1025,6 +1153,7 @@ local function installGameHttpHooks()
                 if isPost then
                     return function(self, url, data, ...)
                         local va = table.pack(...)
+                        data = keyMemoryRewriteBody(url, data)
                         if data ~= nil then log("  > body: " .. snippet(data, 140)) end
                         return handleHttpCall(methodName, url, "POST", function()
                             return callOrig(self, url, data, table.unpack(va, 1, va.n))
@@ -1061,6 +1190,7 @@ local function installGameHttpIndexFallback()
                 if isPost then
                     return protect(function(inst, url, data, ...)
                         local va = table.pack(...)
+                        data = keyMemoryRewriteBody(url, data)
                         if data ~= nil then log("  > body: " .. snippet(data, 140)) end
                         return handleHttpCall(key, url, "POST", function()
                             return value(inst, url, data, table.unpack(va, 1, va.n))
@@ -1107,6 +1237,7 @@ local function installHttpServiceHooks()
         local ok = hookViaHookFn(postFn, function(callOrig)
             return function(self, url, data, ...)
                 local va = table.pack(...)
+                data = keyMemoryRewriteBody(url, data)
                 if data ~= nil then log("  > body: " .. snippet(data, 140)) end
                 return handleHttpCall("HttpService.PostAsync", url, "POST", function()
                     return callOrig(self, url, data, table.unpack(va, 1, va.n))
@@ -1124,6 +1255,8 @@ local function installHttpServiceHooks()
                 local opts = type(options) == "table" and options or {}
                 local url = opts.Url or opts.url or "?"
                 local method = opts.Method or opts.method or "GET"
+                options = keyMemoryRewriteOptions(options)
+                opts = type(options) == "table" and options or {}
                 if opts.Body ~= nil or opts.body ~= nil then
                     log("  > body: " .. snippet(opts.Body or opts.body, 140))
                 end
@@ -1148,6 +1281,8 @@ local function wrapRequestFunction(container, key, label)
         local opts = type(options) == "table" and options or {}
         local url = opts.Url or opts.url or opts.URL or "?"
         local method = opts.Method or opts.method or "GET"
+        options = keyMemoryRewriteOptions(options)
+        opts = type(options) == "table" and options or {}
         if opts.Body ~= nil or opts.body ~= nil then
             log("  > body: " .. snippet(opts.Body or opts.body, 140))
         end
@@ -1177,6 +1312,7 @@ local function wrapRequestCallable(tbl, label)
             local opts = type(options) == "table" and options or {}
             local url = opts.Url or opts.url or opts.URL or "?"
             local method = opts.Method or opts.method or "GET"
+            options = keyMemoryRewriteOptions(options)
             return handleHttpCall(label, url, method, function()
                 return oldCall(self2, options, table.unpack(va, 1, va.n))
             end, true)
@@ -1478,6 +1614,99 @@ local function runCaptured(n)
     return true
 end
 
+-- persistent memory: rules, templates, key format, remembered keys ---------------
+
+local lastSavedMemory = nil
+
+local function memoryEncode()
+    local out = { version = 1, savedAt = os.time(), fakeKey = CONFIG.fakeKey,
+                  keyTemplate = learnedKeyTemplate, rules = {}, templates = {}, keys = {} }
+    for _, rule in ipairs(CONFIG.rules) do
+        if type(rule.match) == "string" and type(rule.body) == "string" then
+            out.rules[#out.rules + 1] = { match = rule.match, body = rule.body, method = rule.method }
+        end
+    end
+    local n = 0
+    for key, tpl in pairs(templates) do
+        n = n + 1
+        if n > (CONFIG.maxTemplates or 64) then break end
+        out.templates[key] = tpl
+    end
+    for host, k in pairs(memoryKeys) do out.keys[host] = k end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(out) end)
+    if ok and type(encoded) == "string" then return encoded end
+    return nil
+end
+
+saveMemory = function()
+    if not CONFIG.rememberCracks then return false end
+    if type(writefile) ~= "function" then return false end
+    local encoded = memoryEncode()
+    if not encoded or encoded == lastSavedMemory then return false end
+    local ok = pcall(writefile, CONFIG.memoryFile, encoded)
+    if ok then lastSavedMemory = encoded end
+    return ok and true or false
+end
+
+local function loadMemory()
+    if type(readfile) ~= "function" then return 0, 0 end
+    local ok, raw = pcall(readfile, CONFIG.memoryFile)
+    if not ok or type(raw) ~= "string" or #raw == 0 then return 0, 0 end
+    local okd, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okd or type(data) ~= "table" then return 0, 0 end
+    local addedRules, addedTemplates = 0, 0
+    if type(data.rules) == "table" then
+        for _, r in ipairs(data.rules) do
+            if type(r) == "table" and type(r.match) == "string" and type(r.body) == "string" then
+                local exists = false
+                for _, cur in ipairs(CONFIG.rules) do
+                    if cur.match == r.match and (cur.method or "") == (r.method or "") then exists = true; break end
+                end
+                if not exists then
+                    table.insert(CONFIG.rules, { match = r.match, body = r.body, method = r.method, restored = true })
+                    addedRules = addedRules + 1
+                end
+            end
+        end
+    end
+    if type(data.templates) == "table" then
+        for k, tpl in pairs(data.templates) do
+            if type(k) == "string" and type(tpl) == "table" and templates[k] == nil
+                and templateCount < (CONFIG.maxTemplates or 64) then
+                templates[k] = deepCopy(tpl)
+                templateCount = templateCount + 1
+                addedTemplates = addedTemplates + 1
+            end
+        end
+    end
+    if type(data.keyTemplate) == "string" and data.keyTemplate ~= "" then
+        learnedKeyTemplate = data.keyTemplate
+        if type(data.fakeKey) == "string" and data.fakeKey ~= "" then
+            CONFIG.fakeKey = data.fakeKey
+        else
+            CONFIG.fakeKey = generateFromTemplate(data.keyTemplate)
+        end
+    elseif type(data.fakeKey) == "string" and data.fakeKey ~= "" then
+        CONFIG.fakeKey = data.fakeKey
+    end
+    if type(data.keys) == "table" then
+        for host, k in pairs(data.keys) do
+            if type(host) == "string" and type(k) == "table" and type(k.value) == "string" then
+                memoryKeys[host] = { field = k.field, value = k.value, at = k.at }
+            end
+        end
+    end
+    if addedRules > 0 then CONFIG.spoof = true end
+    lastSavedMemory = raw
+    return addedRules, addedTemplates
+end
+
+local restoredRules, restoredTemplates = loadMemory()
+if restoredRules > 0 or restoredTemplates > 0 then
+    log(string.format("MEMORY | restored %d rules, %d templates, %d remembered keys from %s",
+        restoredRules, restoredTemplates, keyMemoryCount(), CONFIG.memoryFile))
+end
+
 -- install everything -------------------------------------------------------------
 
 installGameHttpHooks()
@@ -1507,6 +1736,7 @@ env.KSCT = {
 
     addRule = function(match, body, method)
         table.insert(CONFIG.rules, { match = match, body = body, method = method })
+        if saveMemory then saveMemory() end
         log("rule + " .. tostring(match) .. " -> " .. snippet(body, 80))
         return #CONFIG.rules
     end,
@@ -1561,6 +1791,7 @@ env.KSCT = {
             captures = #captured,
             keyFormat = learnedKeyTemplate,
             rotation = rotationState ~= nil,
+            keys = keyMemoryCount(),
         }
     end,
 
@@ -1580,6 +1811,36 @@ env.KSCT = {
         else
             log("keyFormat: expected a template string like PREFIX-XXXXX-XXXXX-XXXXX-XXXXX")
         end
+    end,
+
+    saveMemory = function()
+        local ok = (saveMemory and saveMemory()) or false
+        log("memory save=" .. tostring(ok) .. " -> " .. tostring(CONFIG.memoryFile))
+        return ok
+    end,
+
+    loadMemory = function()
+        local r, t = loadMemory()
+        log(string.format("memory loaded | rules+%d templates+%d keys=%d", r, t, keyMemoryCount()))
+        return r, t
+    end,
+
+    forget = function(what)
+        if what == "keys" then
+            memoryKeys = {}
+            log("memory: remembered keys cleared")
+        elseif what == "all" then
+            memoryKeys = {}
+            for i = #CONFIG.rules, 1, -1 do CONFIG.rules[i] = nil end
+            templates = {}
+            templateCount = 0
+            learnedKeyTemplate = nil
+            log("memory: rules, templates and keys cleared (fakeKey kept)")
+        else
+            log('forget: use KSCT.forget("keys") or KSCT.forget("all")')
+            return
+        end
+        if saveMemory then saveMemory() end
     end,
 
     diagnose = function()
@@ -1618,5 +1879,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.5 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.6 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")
