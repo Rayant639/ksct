@@ -1,40 +1,51 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v3 — single-file, auto-crack + sink capture
+    KeySystem Crack Toolkit (KSCT) v4 — key-gate cracker + payload capture
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
-               (or hookfunc / replaceclosure) or hookmetamethod, request /
+               (or hookfunc / replaceclosure) + hookmetamethod, request /
                http_request / syn.request / http.request, writefile / readfile /
-               appendfile. No external dependencies.
+               appendfile. No external dependencies. Single file, loadstring-hosted.
 
-    Run this BEFORE the key-gated loader in the same executor session.
+    Run this BEFORE the key-gated loader in the same executor session. Then run
+    the gated script and enter ANY key when it asks. KSCT flips the gate in place.
 
-    Two break points, one script:
+    Four gates, one script:
 
-      KEY-SYSTEM CRACK     hooks every HTTP entry point (game:HttpGet,
-                           game:HttpGetAsync, HttpService:GetAsync, PostAsync,
-                           RequestAsync, request, http_request, syn.request,
-                           http.request). AUTO-CRACK is on by default: every
-                           real HTTP response is checked against the spoof
-                           deriver (plain false/invalid/expired/denied/... up to
-                           64 chars -> "true"; JSON with valid/success/access/
-                           premium... false -> true; expired/banned/locked...
-                           true -> false; status "invalid" -> "valid"). A
-                           flipped body is returned IN PLACE of the real one on
-                           that same call, so the loader passes on the first
-                           run, and a replay rule for the endpoint is installed
-                           automatically. Manual override: KSCT.crack(match,
-                           body, method?). Turn auto off: KSCT.setAuto(false).
-                           Lazy true without a real call: KSCT.setAutoTrue(true).
+      HTTP KEY GATE      hooks every HTTP entry point: game:HttpGet/HttpGetAsync/
+                         HttpPost/HttpPostAsync, HttpService:GetAsync/PostAsync/
+                         RequestAsync, and the executor request functions
+                         (request, http_request, <holder>.request). AUTO-CRACK is
+                         on by default: every real HTTP response is run through
+                         the spoof deriver (plain false/invalid/expired/... ->
+                         "true"; JSON valid/success/access/premium... false ->
+                         true; expired/banned/locked... true -> false; status
+                         "invalid" -> "valid"; past expiry numbers -> a year out;
+                         4xx-ish codes -> 200; deny messages -> "valid", with
+                         EN/IT/ES/PT/DE/FR deny words). A flipped body is
+                         returned IN PLACE so the loader passes on the first run,
+                         and a replay rule for that endpoint is installed. A
+                         key-ish URL that ERRORS (403 etc.) is answered "true"
+                         too (spoofOnError). Manual override:
+                         KSCT.crack(match, body, method?). Turn auto off:
+                         KSCT.setAuto(false). Lazy true without a real call:
+                         KSCT.setAutoTrue(true).
 
-      UNIVERSAL BREAKPOINT hooks every execution sink (loadstring via
-                           hookfunction or env reassignment, loadfile, dofile)
-                           and writes every captured payload to
-                           ksct_payload_N.lua. Obfuscation (Luraph, Ironbrew,
-                           MoonSec, Luarmor VM) does not matter here: the VM
-                           must still hand source to a sink. KSCT.dumpGC() is
-                           the fallback for loaders that interpret embedded
-                           bytecode without touching any sink.
+      OWNERSHIP GATE     MarketplaceService.UserOwnsGamePassAsync /
+                         PlayerOwnsAsset and BadgeService.UserHasBadgeAsync
+                         answer true; Player:IsInGroup -> true, GetRankInGroup ->
+                         255 (__namecall). Toggle: KSCT.setOwnership(false).
+
+      KEY CACHE FILE     isfile/readfile on key-ish paths ("key", "licen",
+                         "token", "auth") answer true / the placeholder key.
+                         Toggle: KSCT.setKeyFiles(false).
+
+      EXECUTION SINK     loadstring / loadfile / dofile are hooked and every
+                         captured payload is written to ksct_payload_N.lua.
+                         Obfuscation (Luraph, Ironbrew, MoonSec, Luarmor VM) does
+                         not matter here: the VM must still hand source to a sink.
+                         KSCT.dumpGC() is the fallback for loaders that interpret
+                         embedded bytecode without touching any sink.
 ]]
 
 local CONFIG = {
@@ -45,10 +56,16 @@ local CONFIG = {
     spoof             = false,       -- master switch for rule-based response rewriting
     autoCrack         = true,        -- auto-derive + flip invalid key responses in place
     autoTrue          = false,       -- lazy rule: key-ish URLs -> "true" without a real call
+    spoofOnError      = true,        -- key-ish URL raises (403 etc.) -> answer "true"
+    spoofOwnership    = true,        -- gamepass / asset / badge / group gates answer ok
+    spoofKeyFiles     = true,        -- isfile/readfile on key-ish paths -> fake key
+    fakeKey           = "KSCT-KEY-0000-0000-0000-0000",
     suggest           = true,        -- log candidate spoof bodies
     snippetLen        = 220,
-    autoPatterns      = { "verify", "validate", "checkkey", "check_key", "/key/",
-                          "auth/", "whitelist", "license", "activate" },
+    autoPatterns      = { "verify", "validate", "checkkey", "check_key", "/key/", "key=", "?key",
+                          "auth", "whitelist", "license", "licen", "activate", "hwid",
+                          "keyauth", "luarmor", "gate", "token" },
+    keyFilePatterns   = { "key", "licen", "token", "auth" },
     rules             = {
         -- { match = "keyapi.example.com/verify", body = "true" },
         -- { match = "/v3/verify", method = "POST", body = '{"valid":true}' },
@@ -91,7 +108,41 @@ local function snippet(value, maxLen)
     return s
 end
 
--- payload capture (universal breakpoint) ------------------------------------
+-- hook backend detection -----------------------------------------------------
+
+local hookFn, hookMeta
+for _, name in ipairs({ "hookfunction", "hookfunc", "replaceclosure" }) do
+    local f = rawget(env, name)
+    if type(f) ~= "function" then f = rawget(_G, name) end
+    if type(f) == "function" then hookFn = f; break end
+end
+hookMeta = rawget(env, "hookmetamethod") or rawget(_G, "hookmetamethod")
+
+local newcclosureFn = rawget(env, "newcclosure") or rawget(_G, "newcclosure")
+local function protect(fn)
+    if type(newcclosureFn) == "function" then
+        local ok, wrapped = pcall(newcclosureFn, fn)
+        if ok and type(wrapped) == "function" then return wrapped end
+    end
+    return fn
+end
+
+local HOOKS = { gameHttp = 0, httpService = 0, request = 0, ownership = 0, files = 0, sinks = 0, namecall = 0 }
+
+local function hookViaHookFn(fn, makeHook)
+    if type(fn) ~= "function" or type(hookFn) ~= "function" then return false end
+    local old
+    local wrapper = protect(makeHook(function(...)
+        if type(old) ~= "function" then error("KSCT: hook fired before install completed", 2) end
+        return old(...)
+    end))
+    local ok, ret = pcall(hookFn, fn, wrapper)
+    if not ok then return false end
+    old = ret
+    return true
+end
+
+-- payload capture (universal breakpoint) --------------------------------------
 
 local captured = {}
 local payloadCount = 0
@@ -103,8 +154,7 @@ local function capturePayload(code, chunkname, source)
     local path = CONFIG.capturePrefix .. "_" .. payloadCount .. ".lua"
     local wrote = false
     if type(writefile) == "function" then
-        local ok = pcall(writefile, path, code)
-        wrote = ok
+        wrote = pcall(writefile, path, code)
     end
     captured[payloadCount] = { code = code, chunk = chunkname, source = source, path = path }
     log(string.format("CAPTURE #%d | %d bytes | chunk=%s | via=%s%s", payloadCount, #code,
@@ -112,17 +162,32 @@ local function capturePayload(code, chunkname, source)
         wrote and (" -> " .. path) or " (writefile unavailable)"))
 end
 
--- spoof derivation (auto-crack) -----------------------------------------------
+-- spoof derivation (auto-crack) ------------------------------------------------
 
 local NEG_KEY_PATTERNS = { "expire", "ban", "block", "disable", "lock", "invalid", "error", "denied", "fail" }
 local POS_KEY_PATTERNS = { "valid", "success", "allow", "authoriz", "pass", "verif", "active", "enable",
-                           "premium", "member", "whitelist", "paid", "licens", "authentic", "access" }
-local BAD_WORDS = { "false", "0", "invalid", "expired", "denied", "failed", "fail", "error",
-                    "wrong", "unauthorized", "banned", "disabled", "blocked" }
+                           "premium", "member", "whitelist", "paid", "licens", "authentic", "access",
+                           "granted", "correct", "approved", "subscribed", "unlocked" }
+local BAD_WORDS = { "false", "0", "no", "off", "invalid", "expired", "denied", "failed", "fail", "error",
+                    "wrong", "unauthorized", "banned", "disabled", "blocked",
+                    "invalida", "invalido", "invalide", "scaduto", "scaduta", "scadute",
+                    "errata", "errato", "sbagliata", "sbagliato", "negato", "negata",
+                    "rifiutata", "rifiutato", "bloccato", "bloccata", "disattivato", "disattivata",
+                    "ung\u{00fc}ltig", "abgelaufen", "expir\u{00e9}", "expir\u{00e9}e", "expirado", "expirada",
+                    "caducado", "caducada", "incorrecto", "incorrecta", "incorreto", "incorreta" }
+local BAD_SUBSTR = { "invalid", "expired", "denied", "unauthorized", "wrong", "not valid", "non valid",
+                     "invalida", "invalido", "scadut", "errata", "errato", "sbagliat", "negat", "rifiut",
+                     "bloccat", "disattivat", "ung\u{00fc}ltig", "abgelaufen", "expir\u{00e9}", "expirad", "caducad",
+                     "incorrect", "invalide" }
+local OUTCOME_KEYS = { status = true, state = true, result = true, outcome = true, verdict = true,
+                       message = true, msg = true, reason = true, detail = true, details = true,
+                       description = true, info = true }
 
 local function classifyKey(key)
     if type(key) ~= "string" then return nil end
     key = key:lower()
+    if key:find("unlock", 1, true) or key:find("unblock", 1, true) or key:find("unban", 1, true)
+        or key:find("unexpire", 1, true) then return "pos" end
     if key == "ok" or key == "pass" then return "pos" end
     for _, p in ipairs(NEG_KEY_PATTERNS) do
         if key:find(p, 1, true) then return "neg" end
@@ -138,38 +203,54 @@ local function isBadWord(value)
     for _, w in ipairs(BAD_WORDS) do
         if l == w then return true end
     end
-    return l:find("invalid", 1, true) ~= nil or l:find("expired", 1, true) ~= nil
-        or l:find("denied", 1, true) ~= nil or l:find("unauthorized", 1, true) ~= nil
-        or l:find("wrong", 1, true) ~= nil
+    for _, s in ipairs(BAD_SUBSTR) do
+        if l:find(s, 1, true) then return true end
+    end
+    return false
+end
+
+local function booleanish(l)
+    if l == "false" or l == "0" or l == "no" or l == "off" then return "true" end
+    return nil
 end
 
 local function deriveJsonSpoof(decoded)
     local changed = false
+    local now = os.time()
     local function walk(t)
         for k, v in pairs(t) do
             if type(v) == "table" then
                 walk(v)
             else
-                local cls = classifyKey(k)
+                local lk = tostring(k):lower()
+                local cls = classifyKey(lk)
                 if type(v) == "boolean" then
                     if cls == "pos" and v == false then
-                        t[k] = true
-                        changed = true
+                        t[k] = true; changed = true
                     elseif cls == "neg" and v == true then
-                        t[k] = false
-                        changed = true
+                        t[k] = false; changed = true
                     end
                 elseif type(v) == "string" then
                     local lv = v:lower()
-                    if cls == "pos" and isBadWord(lv) then
-                        t[k] = "valid"
-                        changed = true
-                    elseif cls == "neg" and isBadWord(lv) then
-                        t[k] = ""
-                        changed = true
-                    elseif (tostring(k):lower() == "status" or tostring(k):lower() == "state") and isBadWord(lv) then
-                        t[k] = "valid"
-                        changed = true
+                    if isBadWord(lv) then
+                        if cls == "pos" then
+                            t[k] = booleanish(lv) or "valid"; changed = true
+                        elseif cls == "neg" then
+                            t[k] = nil; changed = true
+                        elseif OUTCOME_KEYS[lk] then
+                            t[k] = "valid"; changed = true
+                        end
+                    end
+                elseif type(v) == "number" then
+                    if cls == "pos" and v == 0 then
+                        t[k] = 1; changed = true
+                    elseif cls == "neg" and v == 1 then
+                        t[k] = 0; changed = true
+                    elseif v >= 400 and v < 600 and (lk:find("code", 1, true) or lk:find("status", 1, true)) then
+                        t[k] = 200; changed = true
+                    elseif (lk:find("expir", 1, true) or lk:find("valid_until", 1, true) or lk:find("validuntil", 1, true))
+                        and v > 1000000000 and v < now then
+                        t[k] = now + 31536000; changed = true
                     end
                 end
             end
@@ -209,7 +290,7 @@ local function suggestSpoof(body)
     end
 end
 
--- http dispatch --------------------------------------------------------------
+-- http dispatch ---------------------------------------------------------------
 
 local function findSpoof(url, method)
     local lowerUrl = tostring(url):lower()
@@ -230,15 +311,12 @@ local function findSpoof(url, method)
     return nil
 end
 
-local function handleHttp(kind, url, method)
-    method = tostring(method or "GET"):upper()
-    local spoofed = CONFIG.spoof and findSpoof(url, method) or nil
-    if spoofed ~= nil then
-        log(string.format("SPOOF [%s %s] %s -> %s", method, kind, tostring(url), snippet(spoofed, 140)))
-        return spoofed
+local function matchesAuto(url)
+    local lower = tostring(url):lower()
+    for _, pat in ipairs(CONFIG.autoPatterns) do
+        if lower:find(pat, 1, true) then return true end
     end
-    log(string.format("HTTP [%s %s] %s", method, kind, tostring(url)))
-    return nil
+    return false
 end
 
 local function noteBody(kind, res)
@@ -259,28 +337,37 @@ local function noteBody(kind, res)
     end
 end
 
-local function matchesAuto(url)
-    local lower = tostring(url):lower()
-    for _, pat in ipairs(CONFIG.autoPatterns) do
-        if lower:find(pat, 1, true) then return true end
-    end
-    return false
+local function applySpoofToTable(res, spoofed)
+    local copy = {}
+    for k, v in pairs(res) do copy[k] = v end
+    if copy.Body ~= nil or copy.body == nil then copy.Body = spoofed end
+    if copy.body ~= nil then copy.body = spoofed end
+    if copy.Success ~= nil or copy.success == nil then copy.Success = true end
+    if copy.success ~= nil then copy.success = true end
+    if copy.StatusCode ~= nil or copy.status_code == nil then copy.StatusCode = 200 end
+    if copy.status_code ~= nil then copy.status_code = 200 end
+    if copy.StatusMessage ~= nil then copy.StatusMessage = "OK" end
+    return copy
 end
 
--- called after every REAL http response. logs it, then (autoCrack) derives the
+local function makeSpoofResponse(spoofed)
+    return { Success = true, StatusCode = 200, StatusMessage = "OK", Headers = {},
+             Body = spoofed, body = spoofed, success = true, status_code = 200 }
+end
+
+-- called after every REAL http response: logs it, then (autoCrack) derives the
 -- flipped "valid" body, installs a replay rule for the endpoint and returns the
 -- spoofed body in place of the real one so the loader passes on the first run.
--- Applies to every URL: the deriver itself is conservative, so non-gate
--- responses pass through untouched.
 local function processResponse(kind, url, method, res)
     method = tostring(method or "GET"):upper()
     noteBody(kind, res)
     if not CONFIG.autoCrack then return res end
 
-    local body
+    local body, isTable
     if type(res) == "string" then
         body = res
     elseif type(res) == "table" then
+        isTable = true
         body = res.Body or res.body
     end
     if type(body) ~= "string" then return res end
@@ -299,215 +386,378 @@ local function processResponse(kind, url, method, res)
     log(string.format("AUTO-CRACK [%s %s] %s | %s -> %s", method, kind, endpoint,
         snippet(body, 80), snippet(spoofed, 140)))
 
-    if type(res) == "string" then return spoofed end
-    local copy = {}
-    for k, v in pairs(res) do copy[k] = v end
-    copy.Body = spoofed
-    copy.StatusCode = 200
-    copy.Success = true
-    return copy
+    if isTable then return applySpoofToTable(res, spoofed) end
+    return spoofed
 end
 
--- hook backend detection -----------------------------------------------------
+-- one funnel for every HTTP sink ------------------------------------------------
 
-local hookFn, hookMeta
-for _, name in ipairs({ "hookfunction", "hookfunc", "replaceclosure" }) do
-    local f = rawget(env, name)
-    if type(f) ~= "function" then f = rawget(_G, name) end
-    if type(f) == "function" then hookFn = f; break end
+local function handleHttpCall(kind, url, method, realCall, tableShape)
+    method = tostring(method or "GET"):upper()
+    if CONFIG.spoof then
+        local spoofed = findSpoof(url, method)
+        if spoofed ~= nil then
+            log(string.format("SPOOF [%s %s] %s -> %s", method, kind, tostring(url), snippet(spoofed, 140)))
+            if tableShape then return makeSpoofResponse(spoofed) end
+            return spoofed
+        end
+    end
+    log(string.format("HTTP [%s %s] %s", method, kind, tostring(url)))
+    local ok, res = pcall(realCall)
+    if not ok then
+        if CONFIG.spoofOnError and matchesAuto(url) then
+            local endpoint = tostring(url):gsub("%?.*$", "")
+            table.insert(CONFIG.rules, { match = endpoint, body = "true", method = method, auto = true })
+            CONFIG.spoof = true
+            log(string.format("AUTO-CRACK-ERR [%s %s] %s | %s -> \"true\"", method, kind, endpoint, snippet(res, 100)))
+            if tableShape then return makeSpoofResponse("true") end
+            return "true"
+        end
+        error(res, 0)
+    end
+    return processResponse(kind, url, method, res)
 end
-hookMeta = rawget(env, "hookmetamethod") or rawget(_G, "hookmetamethod")
 
--- game:HttpGet / game:HttpGetAsync ------------------------------------------
+-- game:HttpGet / HttpGetAsync / HttpPost / HttpPostAsync ------------------------
 
-local hookedGameHttp = 0
-if hookFn then
-    for _, methodName in ipairs({ "HttpGet", "HttpGetAsync" }) do
+local function installGameHttpHooks()
+    if type(hookFn) ~= "function" then return end
+    for _, methodName in ipairs({ "HttpGet", "HttpGetAsync", "HttpPost", "HttpPostAsync" }) do
         local fn = game[methodName]
         if type(fn) == "function" then
-            local old
-            local ok
-            ok, old = pcall(hookFn, fn, function(self, url, ...)
-                local spoofed = handleHttp(methodName, url, "GET")
-                if spoofed ~= nil then return spoofed end
-                local res = old(self, url, ...)
-                return processResponse(methodName, url, "GET", res)
+            local isPost = (methodName == "HttpPost" or methodName == "HttpPostAsync")
+            local ok = hookViaHookFn(fn, function(callOrig)
+                if isPost then
+                    return function(self, url, data, ...)
+                        local va = table.pack(...)
+                        if data ~= nil then log("  > body: " .. snippet(data, 140)) end
+                        return handleHttpCall(methodName, url, "POST", function()
+                            return callOrig(self, url, data, table.unpack(va, 1, va.n))
+                        end, false)
+                    end
+                end
+                return function(self, url, ...)
+                    local va = table.pack(...)
+                    return handleHttpCall(methodName, url, "GET", function()
+                        return callOrig(self, url, table.unpack(va, 1, va.n))
+                    end, false)
+                end
             end)
-            if ok and type(old) == "function" then
-                hookedGameHttp = hookedGameHttp + 1
+            if ok then
+                HOOKS.gameHttp = HOOKS.gameHttp + 1
             else
-                log("hookfunction failed on " .. methodName .. ": " .. tostring(old))
+                log("hookfunction failed on game." .. methodName)
             end
         end
     end
 end
 
--- fallback: hook the __index metamethod on game -----------------------------
-if hookedGameHttp == 0 and type(hookMeta) == "function" then
+-- fallback: hook the __index metamethod on game when hookfunction is absent ----
+
+local function installGameHttpIndexFallback()
+    if HOOKS.gameHttp > 0 or type(hookMeta) ~= "function" then return end
     local oldIndex
-    local ok
-    ok, oldIndex = pcall(hookMeta, game, "__index", function(self, key)
-        local value = oldIndex(self, key)
-        if (key == "HttpGet" or key == "HttpGetAsync") and type(value) == "function" then
-            return function(inst, url, ...)
-                local spoofed = handleHttp(key, url, "GET")
-                if spoofed ~= nil then return spoofed end
-                local res = value(inst, url, ...)
-                return processResponse(key, url, "GET", res)
+    local ok = pcall(function()
+        oldIndex = hookMeta(game, "__index", function(self, key)
+            local value = oldIndex(self, key)
+            local isGet = (key == "HttpGet" or key == "HttpGetAsync")
+            local isPost = (key == "HttpPost" or key == "HttpPostAsync")
+            if (isGet or isPost) and type(value) == "function" then
+                if isPost then
+                    return protect(function(inst, url, data, ...)
+                        local va = table.pack(...)
+                        if data ~= nil then log("  > body: " .. snippet(data, 140)) end
+                        return handleHttpCall(key, url, "POST", function()
+                            return value(inst, url, data, table.unpack(va, 1, va.n))
+                        end, false)
+                    end)
+                end
+                return protect(function(inst, url, ...)
+                    local va = table.pack(...)
+                    return handleHttpCall(key, url, "GET", function()
+                        return value(inst, url, table.unpack(va, 1, va.n))
+                    end, false)
+                end)
             end
-        end
-        return value
+            return value
+        end)
     end)
-    if ok then
-        hookedGameHttp = 1
-    else
-        log("hookmetamethod failed: " .. tostring(oldIndex))
+    if ok and oldIndex ~= nil then
+        HOOKS.gameHttp = 1
+    elseif not ok then
+        log("hookmetamethod(game.__index) failed: " .. tostring(oldIndex))
     end
 end
 
--- HttpService:GetAsync / PostAsync / RequestAsync ---------------------------
+-- HttpService:GetAsync / PostAsync / RequestAsync ------------------------------
 
-if hookFn then
+local function installHttpServiceHooks()
+    if type(hookFn) ~= "function" then return end
+
     local getFn = HttpService.GetAsync
     if type(getFn) == "function" then
-        local old
-        local ok
-        ok, old = pcall(hookFn, getFn, function(self, url, ...)
-            local spoofed = handleHttp("HttpService.GetAsync", url, "GET")
-            if spoofed ~= nil then return spoofed end
-            local res = old(self, url, ...)
-            return processResponse("HttpService.GetAsync", url, "GET", res)
+        local ok = hookViaHookFn(getFn, function(callOrig)
+            return function(self, url, ...)
+                local va = table.pack(...)
+                return handleHttpCall("HttpService.GetAsync", url, "GET", function()
+                    return callOrig(self, url, table.unpack(va, 1, va.n))
+                end, false)
+            end
         end)
-        if not ok then log("hook GetAsync failed: " .. tostring(old)) end
+        if ok then HOOKS.httpService = HOOKS.httpService + 1 else log("hook GetAsync failed") end
     end
 
     local postFn = HttpService.PostAsync
     if type(postFn) == "function" then
-        local old
-        local ok
-        ok, old = pcall(hookFn, postFn, function(self, url, data, ...)
-            log("  > body: " .. snippet(data, 140))
-            local spoofed = handleHttp("HttpService.PostAsync", url, "POST")
-            if spoofed ~= nil then return spoofed end
-            local res = old(self, url, data, ...)
-            return processResponse("HttpService.PostAsync", url, "POST", res)
+        local ok = hookViaHookFn(postFn, function(callOrig)
+            return function(self, url, data, ...)
+                local va = table.pack(...)
+                if data ~= nil then log("  > body: " .. snippet(data, 140)) end
+                return handleHttpCall("HttpService.PostAsync", url, "POST", function()
+                    return callOrig(self, url, data, table.unpack(va, 1, va.n))
+                end, false)
+            end
         end)
-        if not ok then log("hook PostAsync failed: " .. tostring(old)) end
+        if ok then HOOKS.httpService = HOOKS.httpService + 1 else log("hook PostAsync failed") end
     end
 
     local reqFn = HttpService.RequestAsync
     if type(reqFn) == "function" then
-        local old
-        local ok
-        ok, old = pcall(hookFn, reqFn, function(self, options, ...)
-            local opts = type(options) == "table" and options or {}
-            local url = opts.Url or opts.url or "?"
-            local method = opts.Method or opts.method or "GET"
-            if opts.Body ~= nil or opts.body ~= nil then
-                log("  > body: " .. snippet(opts.Body or opts.body, 140))
+        local ok = hookViaHookFn(reqFn, function(callOrig)
+            return function(self, options, ...)
+                local va = table.pack(...)
+                local opts = type(options) == "table" and options or {}
+                local url = opts.Url or opts.url or "?"
+                local method = opts.Method or opts.method or "GET"
+                if opts.Body ~= nil or opts.body ~= nil then
+                    log("  > body: " .. snippet(opts.Body or opts.body, 140))
+                end
+                return handleHttpCall("HttpService.RequestAsync", url, method, function()
+                    return callOrig(self, options, table.unpack(va, 1, va.n))
+                end, true)
             end
-            local spoofed = handleHttp("HttpService.RequestAsync", url, method)
-            if spoofed ~= nil then
-                return { StatusCode = 200, Success = true, Body = spoofed, Headers = {} }
-            end
-            local res = old(self, options, ...)
-            return processResponse("HttpService.RequestAsync", url, method, res)
         end)
-        if not ok then log("hook RequestAsync failed: " .. tostring(old)) end
+        if ok then HOOKS.httpService = HOOKS.httpService + 1 else log("hook RequestAsync failed") end
     end
 end
 
--- executor HTTP globals: request / http_request / syn.request / http.request
+-- executor request globals: request / http_request / <holder>.request ----------
 
 local function wrapRequestFunction(container, key, label)
     local fn = container[key]
     if type(fn) ~= "function" then return false end
-    container[key] = function(options)
+    container[key] = protect(function(options, ...)
+        local va = table.pack(...)
         local opts = type(options) == "table" and options or {}
         local url = opts.Url or opts.url or opts.URL or "?"
         local method = opts.Method or opts.method or "GET"
         if opts.Body ~= nil or opts.body ~= nil then
             log("  > body: " .. snippet(opts.Body or opts.body, 140))
         end
-        local spoofed = handleHttp(label, url, method)
-        if spoofed ~= nil then
-            return { StatusCode = 200, Success = true, Body = spoofed, Headers = {} }
-        end
-        local res = fn(options)
-        return processResponse(label, url, method, res)
-    end
+        return handleHttpCall(label, url, method, function()
+            return fn(options, table.unpack(va, 1, va.n))
+        end, true)
+    end)
     log("wrapped " .. label)
+    HOOKS.request = HOOKS.request + 1
     return true
 end
 
-for _, name in ipairs({ "request", "http_request" }) do
-    if type(env[name]) == "function" then
-        wrapRequestFunction(env, name, name)
-    end
+local function wrapRequestCallable(tbl, label)
+    if type(hookMeta) ~= "function" then return false end
+    local mt = getmetatable(tbl)
+    if type(mt) ~= "table" or type(mt.__call) ~= "function" then return false end
+    local oldCall
+    local ok = pcall(function()
+        oldCall = hookMeta(tbl, "__call", protect(function(self2, options, ...)
+            local va = table.pack(...)
+            local opts = type(options) == "table" and options or {}
+            local url = opts.Url or opts.url or opts.URL or "?"
+            local method = opts.Method or opts.method or "GET"
+            return handleHttpCall(label, url, method, function()
+                return oldCall(self2, options, table.unpack(va, 1, va.n))
+            end, true)
+        end))
+    end)
+    if ok then HOOKS.request = HOOKS.request + 1 end
+    return ok
 end
-for _, holder in ipairs({ "syn", "http" }) do
-    if type(env[holder]) == "table" and type(env[holder].request) == "function" then
-        wrapRequestFunction(env[holder], "request", holder .. ".request")
+
+local function installRequestHooks()
+    for _, name in ipairs({ "request", "http_request" }) do
+        local holder = env
+        local v = env[name]
+        if v == nil then holder = _G; v = _G[name] end
+        if type(v) == "function" then
+            wrapRequestFunction(holder, name, name)
+        elseif type(v) == "table" then
+            if type(v.request) == "function" then
+                wrapRequestFunction(v, "request", name .. ".request")
+            end
+            wrapRequestCallable(v, name)
+        end
+    end
+    for _, holderName in ipairs({ "syn", "http", "krnl", "fluxus", "evon", "delta", "wave", "awp",
+                                  "solara", "xeno", "swift", "sirius", "trigon", "argon", "potassium" }) do
+        local t = env[holderName]
+        if type(t) == "table" and type(t.request) == "function" then
+            wrapRequestFunction(t, "request", holderName .. ".request")
+        end
     end
 end
 
--- execution sinks: loadstring / loadfile / dofile ---------------------------
+-- ownership gates: gamepass / asset / badge / group ------------------------------
+
+local function installOwnershipHooks()
+    if not CONFIG.spoofOwnership or type(hookFn) ~= "function" then return end
+
+    local okMs, MarketplaceService = pcall(function() return game:GetService("MarketplaceService") end)
+    if okMs and MarketplaceService then
+        for _, methodName in ipairs({ "UserOwnsGamePassAsync", "PlayerOwnsAsset" }) do
+            local fn = MarketplaceService[methodName]
+            if type(fn) == "function" then
+                local ok = hookViaHookFn(fn, function()
+                    return function() return true end
+                end)
+                if ok then HOOKS.ownership = HOOKS.ownership + 1 end
+            end
+        end
+    end
+
+    local okBs, BadgeService = pcall(function() return game:GetService("BadgeService") end)
+    if okBs and BadgeService then
+        local fn = BadgeService.UserHasBadgeAsync
+        if type(fn) == "function" then
+            local ok = hookViaHookFn(fn, function()
+                return function() return true end
+            end)
+            if ok then HOOKS.ownership = HOOKS.ownership + 1 end
+        end
+    end
+
+    -- group gates ride the __namecall metamethod: IsInGroup -> true, GetRankInGroup -> 255
+    if type(hookMeta) == "function" and type(getnamecallmethod) == "function" then
+        local okName = pcall(function()
+            local oldNamecall
+            oldNamecall = hookMeta(game, "__namecall", function(self2, ...)
+                local m = getnamecallmethod()
+                if m == "IsInGroup" then return true end
+                if m == "GetRankInGroup" then return 255 end
+                return oldNamecall(self2, ...)
+            end)
+            return oldNamecall ~= nil
+        end)
+        if okName then HOOKS.namecall = HOOKS.namecall + 1 end
+    end
+end
+
+-- key cache file gates: isfile / readfile ----------------------------------------
+
+local function isKeyPath(path)
+    local p = tostring(path):lower()
+    for _, pat in ipairs(CONFIG.keyFilePatterns) do
+        if p:find(pat, 1, true) then return true end
+    end
+    return false
+end
+
+local function installKeyFileHooks()
+    if not CONFIG.spoofKeyFiles then return end
+    local function setGlobal(name, fn)
+        pcall(function() env[name] = fn end)
+        if _G ~= env then pcall(function() _G[name] = fn end) end
+    end
+
+    if type(isfile) == "function" then
+        local origIsfile = isfile
+        local wrapped = protect(function(path)
+            local ok, res = pcall(origIsfile, path)
+            if ok and res then return true end
+            if isKeyPath(path) then return true end
+            return ok and res or false
+        end)
+        setGlobal("isfile", wrapped)
+        HOOKS.files = HOOKS.files + 1
+        log("hooked isfile")
+    end
+
+    if type(readfile) == "function" then
+        local origReadfile = readfile
+        local wrapped = protect(function(path)
+            local ok, data = pcall(origReadfile, path)
+            if ok and type(data) == "string" and #data > 0 then return data end
+            if isKeyPath(path) then return CONFIG.fakeKey end
+            if ok then return data end
+            error(data, 0)
+        end)
+        setGlobal("readfile", wrapped)
+        HOOKS.files = HOOKS.files + 1
+        log("hooked readfile")
+    end
+end
+
+-- execution sinks: loadstring / loadfile / dofile -------------------------------
 
 local baselineLoadstring = env.loadstring
 if type(baselineLoadstring) ~= "function" then baselineLoadstring = _G.loadstring end
 
-if CONFIG.captureLoadstring then
+local function installLoadstringHook()
+    if not CONFIG.captureLoadstring then return end
     local fn = baselineLoadstring
-    if type(fn) == "function" then
-        local hooked = false
-        if hookFn then
-            local old
-            local ok
-            ok, old = pcall(hookFn, fn, function(code, chunkname, ...)
-                if not captureSuppressed then
-                    capturePayload(code, chunkname, "loadstring")
-                end
-                return old(code, chunkname, ...)
-            end)
-            hooked = ok and type(old) == "function"
+    if type(fn) ~= "function" then
+        log("loadstring not present in this executor")
+        return
+    end
+    local hooked = hookViaHookFn(fn, function(callOrig)
+        return function(code, chunkname, ...)
+            local va = table.pack(...)
+            if not captureSuppressed then capturePayload(code, chunkname, "loadstring") end
+            return callOrig(code, chunkname, table.unpack(va, 1, va.n))
         end
-        if not hooked then
-            local wrapper = function(code, chunkname, ...)
-                if not captureSuppressed then
-                    capturePayload(code, chunkname, "loadstring")
-                end
-                return fn(code, chunkname, ...)
-            end
-            env.loadstring = wrapper
-            if _G ~= env then _G.loadstring = wrapper end
-        end
+    end)
+    if not hooked then
+        local wrapper = protect(function(code, chunkname, ...)
+            if not captureSuppressed then capturePayload(code, chunkname, "loadstring") end
+            return fn(code, chunkname, ...)
+        end)
+        env.loadstring = wrapper
+        if _G ~= env then _G.loadstring = wrapper end
+        hooked = true
+    end
+    if hooked then
+        HOOKS.sinks = HOOKS.sinks + 1
         log("sink hooked: loadstring")
     else
-        log("loadstring not present in this executor")
+        log("loadstring hook failed")
     end
 end
 
 local function wrapSinkFile(name)
     local fn = env[name]
     if type(fn) ~= "function" then return end
-    env[name] = function(path, ...)
-        if type(readfile) == "function" then
+    env[name] = protect(function(path, ...)
+        local va = table.pack(...)
+        if type(readfile) == "function" and not captureSuppressed then
             local ok, data = pcall(readfile, path)
-            if ok and type(data) == "string" and not captureSuppressed then
+            if ok and type(data) == "string" then
                 capturePayload(data, tostring(path), name)
             end
         end
-        return fn(path, ...)
-    end
+        return fn(path, table.unpack(va, 1, va.n))
+    end)
+    HOOKS.sinks = HOOKS.sinks + 1
     log("sink hooked: " .. name)
 end
 
-if CONFIG.captureLoadfile then
-    wrapSinkFile("loadfile")
-    wrapSinkFile("dofile")
+local function installSinkHooks()
+    installLoadstringHook()
+    if CONFIG.captureLoadfile then
+        wrapSinkFile("loadfile")
+        wrapSinkFile("dofile")
+    end
 end
 
--- gc string dump fallback (embedded / interpreted payloads) -----------------
+-- gc string dump fallback (embedded / interpreted payloads) --------------------
 
 local function collectStrings()
     if type(getgc) ~= "function" then return {} end
@@ -542,7 +792,7 @@ local function dumpGC(minLen, limit)
     return dumped
 end
 
--- static scan of a loader source --------------------------------------------
+-- static scan of a loader source ------------------------------------------------
 
 local function scanSource(source, label)
     source = tostring(source or "")
@@ -573,7 +823,7 @@ local function scanSource(source, label)
     return hits
 end
 
--- run a captured payload without the loader ---------------------------------
+-- run a captured payload without the loader -------------------------------------
 
 local function runCaptured(n)
     local idx = n or payloadCount
@@ -598,19 +848,31 @@ local function runCaptured(n)
     return true
 end
 
--- control surface ------------------------------------------------------------
+-- install everything -------------------------------------------------------------
+
+installGameHttpHooks()
+installGameHttpIndexFallback()
+installHttpServiceHooks()
+installRequestHooks()
+installOwnershipHooks()
+installKeyFileHooks()
+installSinkHooks()
+
+-- control surface ----------------------------------------------------------------
 
 env.KSCT = {
     config = CONFIG,
     captured = captured,
+    hooks = HOOKS,
     log = log,
     snippet = snippet,
 
     status = function()
-        local backend = hookFn and "hookfunction" or hookMeta and "hookmetamethod" or "none"
-        log(string.format("status | spoof=%s autoCrack=%s autoTrue=%s rules=%d captures=%d backend=%s gameHttpHooks=%d",
-            tostring(CONFIG.spoof), tostring(CONFIG.autoCrack), tostring(CONFIG.autoTrue), #CONFIG.rules, #captured,
-            backend, hookedGameHttp))
+        local backend = hookFn and "hookfunction" or (hookMeta and "hookmetamethod" or "none")
+        log(string.format("status | autoCrack=%s spoof=%s autoTrue=%s errSpoof=%s ownership=%s keyFiles=%s | rules=%d captures=%d | backend=%s | hooks game=%d http=%d request=%d ownership=%d files=%d sinks=%d namecall=%d",
+            tostring(CONFIG.autoCrack), tostring(CONFIG.spoof), tostring(CONFIG.autoTrue), tostring(CONFIG.spoofOnError),
+            tostring(CONFIG.spoofOwnership), tostring(CONFIG.spoofKeyFiles), #CONFIG.rules, #captured, backend,
+            HOOKS.gameHttp, HOOKS.httpService, HOOKS.request, HOOKS.ownership, HOOKS.files, HOOKS.sinks, HOOKS.namecall))
     end,
 
     addRule = function(match, body, method)
@@ -640,6 +902,16 @@ env.KSCT = {
         log("autoTrue=" .. tostring(CONFIG.autoTrue) .. " spoof=" .. tostring(CONFIG.spoof))
     end,
 
+    setOwnership = function(v)
+        CONFIG.spoofOwnership = v and true or false
+        log("spoofOwnership=" .. tostring(CONFIG.spoofOwnership) .. " (takes effect on next reload)")
+    end,
+
+    setKeyFiles = function(v)
+        CONFIG.spoofKeyFiles = v and true or false
+        log("spoofKeyFiles=" .. tostring(CONFIG.spoofKeyFiles))
+    end,
+
     crack = function(match, body, method)
         env.KSCT.addRule(match, body, method)
         CONFIG.spoof = true
@@ -667,5 +939,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed — run the key-gated script now. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; manual override: KSCT.crack(match, body, method).")

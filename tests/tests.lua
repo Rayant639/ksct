@@ -1,0 +1,104 @@
+-- tests/tests.lua — assertions run after ksct.lua (combined by run_tests.py)
+
+local G = getgenv()
+local KSCT = G.KSCT
+local failures = 0
+
+local function check(name, cond, detail)
+    if cond then
+        print("PASS " .. name)
+    else
+        failures = failures + 1
+        print("FAIL " .. name .. " | " .. tostring(detail))
+    end
+end
+
+-- T1: plain "false" flipped in place on the first call (game:HttpGet)
+MOCK.routes["https://gate.test/verify.txt"] = { body = "false" }
+local r1 = game:HttpGet("https://gate.test/verify.txt")
+check("T1 plain false -> true via game:HttpGet", r1 == "true", r1)
+
+-- T1b: the auto-installed replay rule answers without a live route
+MOCK.routes["https://gate.test/verify.txt"] = { err = "mock: should not be reached" }
+local r1b = game:HttpGet("https://gate.test/verify.txt")
+check("T1b replay rule serves spoof without network", r1b == "true", r1b)
+
+-- T2: JSON key response through getgenv().request (table-shaped response)
+MOCK.routes["https://api.keg.gg/v1/key/check"] = {
+    body = '{"valid":false,"success":false,"message":"invalid key","expires_at":1600000000,"banned":false}',
+}
+local res2 = G.request({ Url = "https://api.keg.gg/v1/key/check", Method = "POST", Body = "key=abc" })
+local ok2, t2 = pcall(function() return MOCK.HttpService:JSONDecode(res2.Body) end)
+check("T2 JSON valid/success flipped", ok2 and t2.valid == true and t2.success == true, res2.Body)
+check("T2 deny message -> valid", ok2 and t2.message == "valid", res2.Body)
+check("T2 past expires_at bumped future", ok2 and type(t2.expires_at) == "number" and t2.expires_at > os.time(), res2.Body)
+check("T2 StatusCode/Success forced", res2.StatusCode == 200 and res2.Success == true, tostring(res2.StatusCode))
+
+-- T3: long non-JSON script body must pass through untouched
+local scriptBody = "local a = 1\nprint('hub script') -- " .. string.rep("padding ", 12) .. "invalid key expired false"
+MOCK.routes["https://hub.test/script.lua"] = { body = scriptBody }
+local r3 = game:HttpGet("https://hub.test/script.lua")
+check("T3 long non-JSON script body passes untouched", r3 == scriptBody, tostring(r3))
+
+-- T4: a key-ish URL that raises (403) is answered "true"
+MOCK.routes["https://gate.test/key/check"] = { err = "HttpError: 403 Forbidden" }
+local r4 = game:HttpGet("https://gate.test/key/check")
+check("T4 403 on key-ish URL -> true", r4 == "true", tostring(r4))
+
+-- T5: ownership gates
+local gp = MOCK.MarketplaceService:UserOwnsGamePassAsync(123, 456)
+check("T5 UserOwnsGamePassAsync -> true", gp == true, tostring(gp))
+local pa = MOCK.MarketplaceService:PlayerOwnsAsset(123, 456)
+check("T5 PlayerOwnsAsset -> true", pa == true, tostring(pa))
+local hb = MOCK.BadgeService:UserHasBadgeAsync(123, 456)
+check("T5 UserHasBadgeAsync -> true", hb == true, tostring(hb))
+
+-- T6: key cache files
+check("T6 isfile(key.txt) -> true", G.isfile("key.txt") == true, tostring(G.isfile("key.txt")))
+check("T6 readfile(key.txt) -> fake key", G.readfile("key.txt") == KSCT.config.fakeKey, tostring(G.readfile("key.txt")))
+local otherOk = pcall(G.readfile, "other.txt")
+check("T6 readfile(other.txt) still errors", otherOk == false, tostring(otherOk))
+local logOk = pcall(G.readfile, "ksct_log.txt")
+check("T6 readfile(ksct_log.txt) reaches real file", logOk == true, tostring(logOk))
+
+-- T7: loadstring capture
+local before = #KSCT.captured
+local chunk = G.loadstring("return 40 + 2", "=capture_test")
+local cap = KSCT.captured[#KSCT.captured]
+check("T7 loadstring still compiles and runs", chunk ~= nil and chunk() == 42, tostring(chunk))
+check("T7 payload captured", #KSCT.captured == before + 1 and cap ~= nil and cap.code == "return 40 + 2",
+    tostring(#KSCT.captured))
+local cf = MOCK.files["ksct_payload_" .. #KSCT.captured .. ".lua"]
+check("T7 capture written to ksct_payload_N.lua", cf == "return 40 + 2", tostring(cf))
+
+-- T8: manual rule through the request table
+KSCT.crack("manual.test/verify", '{"ok":true}', "POST")
+MOCK.routes["https://manual.test/verify"] = { err = "mock: should not be reached" }
+local res8 = G.request({ Url = "https://manual.test/verify", Method = "POST", Body = "x" })
+local ok8, t8 = pcall(function() return MOCK.HttpService:JSONDecode(res8.Body) end)
+check("T8 manual rule -> spoofed table response", ok8 and t8.ok == true and res8.StatusCode == 200, res8.Body)
+
+-- T9: HttpService:RequestAsync path (hooked via hookfunction)
+MOCK.routes["https://api.keg.gg/v2/license/check"] = { body = '{"licensed":false,"expired":true}' }
+local res9 = MOCK.HttpService:RequestAsync({ Url = "https://api.keg.gg/v2/license/check", Method = "GET" })
+local ok9, t9 = pcall(function() return MOCK.HttpService:JSONDecode(res9.Body) end)
+check("T9 RequestAsync JSON flip", ok9 and t9.licensed == true and t9.expired == false, res9.Body)
+
+-- T10: HttpService:GetAsync string path
+MOCK.routes["https://api.keg.gg/v3/activate?x=1"] = { body = "expired" }
+local r10 = MOCK.HttpService:GetAsync("https://api.keg.gg/v3/activate?x=1")
+check("T10 GetAsync plain expired -> true", r10 == "true", tostring(r10))
+
+-- T11: game:HttpPost path, JSON status + numeric code
+MOCK.routes["https://api.keg.gg/v4/validate"] = { body = '{"status":"invalid","code":403}' }
+local r11 = game:HttpPost("https://api.keg.gg/v4/validate", "key=xyz")
+local ok11, t11 = pcall(function() return MOCK.HttpService:JSONDecode(r11) end)
+check("T11 HttpPost status->valid, code 403->200", ok11 and t11.status == "valid" and t11.code == 200, tostring(r11))
+
+-- summary
+KSCT.status()
+if failures == 0 then
+    print("ALL PASS")
+else
+    print("FAILURES: " .. failures)
+end
