@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.2 — key-gate cracker + payload capture + live telemetry
+    KeySystem Crack Toolkit (KSCT) v4.3 — key-gate cracker + payload capture + live telemetry + success templates
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -67,6 +67,8 @@ local CONFIG = {
                           "keyauth", "luarmor", "gate", "token" },
     keyFilePatterns   = { "key", "licen", "token", "auth" },
     telemetryUrls     = { "http://127.0.0.1:8787/log", "https://ntfy.sh/ksct-de1a391041a7" },
+    templateMerge     = true,        -- on a flipped deny, merge missing fields from the last good JSON reply on that endpoint
+    maxTemplates      = 64,
     rules             = {
         -- { match = "keyapi.example.com/verify", body = "true" },
         -- { match = "/v3/verify", method = "POST", body = '{"valid":true}' },
@@ -207,7 +209,9 @@ local BAD_WORDS = { "false", "0", "no", "off", "invalid", "expired", "denied", "
 local BAD_SUBSTR = { "invalid", "expired", "denied", "unauthorized", "wrong", "not valid", "non valid",
                      "invalida", "invalido", "scadut", "errata", "errato", "sbagliat", "negat", "rifiut",
                      "bloccat", "disattivat", "ung\u{00fc}ltig", "abgelaufen", "expir\u{00e9}", "expirad", "caducad",
-                     "incorrect", "invalide" }
+                     "incorrect", "invalide",
+                     "does not exist", "doesn't exist", "not exist", "not found", "no such", "not allowed",
+                     "not permitted", "unknown key", "no key", "forbidden", "revoked", "suspended" }
 local OUTCOME_KEYS = { status = true, state = true, result = true, outcome = true, verdict = true,
                        message = true, msg = true, reason = true, detail = true, details = true,
                        description = true, info = true }
@@ -243,7 +247,128 @@ local function booleanish(l)
     return nil
 end
 
-local function deriveJsonSpoof(decoded)
+-- success templates: remember the shape of a good JSON reply per endpoint path ---
+
+local templates = {}
+local templateCount = 0
+local authMergeSeen = false
+local serverGateLogged = false
+
+local function pathKeyOf(url)
+    local u = tostring(url or ""):gsub("^%a+://", "")
+    u = u:gsub("[?#].*$", "")
+    local slash = u:find("/", 1, true)
+    if not slash then return "/" end
+    return u:sub(slash)
+end
+
+local function deepCopy(v, depth)
+    depth = depth or 0
+    if type(v) ~= "table" or depth > 8 then return v end
+    local out = {}
+    for k, val in pairs(v) do out[k] = deepCopy(val, depth + 1) end
+    return out
+end
+
+local ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+local HEXCH = "0123456789abcdef"
+
+local function randStr(alpha, n)
+    local out = {}
+    for i = 1, n do
+        local idx = math.random(#alpha)
+        out[i] = alpha:sub(idx, idx)
+    end
+    return table.concat(out)
+end
+
+local function looksSuccessful(decoded)
+    if type(decoded) ~= "table" then return false end
+    local good = true
+    local function walk(t)
+        for k, v in pairs(t) do
+            if not good then return end
+            local lk = type(k) == "string" and k:lower() or nil
+            if type(v) == "table" then
+                walk(v)
+            elseif lk then
+                local cls = classifyKey(lk)
+                if type(v) == "boolean" then
+                    if (cls == "pos" and v == false) or (cls == "neg" and v == true) then good = false end
+                elseif type(v) == "string" then
+                    local up = v:upper()
+                    if isBadWord(v) then good = false
+                    elseif (lk == "code" or lk == "status" or lk == "result")
+                        and up:match("^KEY_") and up ~= "KEY_VALID" then good = false end
+                elseif type(v) == "number" then
+                    if cls == "neg" and v == 1 then good = false
+                    elseif v >= 400 and v < 600 and (lk:find("code", 1, true) or lk:find("status", 1, true)) then good = false end
+                end
+            end
+        end
+    end
+    walk(decoded)
+    return good
+end
+
+local function rememberTemplate(url, decoded)
+    if not CONFIG.templateMerge or type(decoded) ~= "table" then return end
+    local key = pathKeyOf(url)
+    if templates[key] then
+        templates[key] = deepCopy(decoded)
+        return
+    end
+    if templateCount >= (CONFIG.maxTemplates or 64) then return end
+    templates[key] = deepCopy(decoded)
+    templateCount = templateCount + 1
+end
+
+local function templateFor(url)
+    local key = pathKeyOf(url)
+    if templates[key] then return templates[key] end
+    local tail = key:match("([^/]+)$")
+    if not tail then return nil end
+    for k, t in pairs(templates) do
+        if k ~= key and k:match("([^/]+)$") == tail then return t end
+    end
+    return nil
+end
+
+local function mergeTemplate(decoded, url)
+    if not CONFIG.templateMerge then return 0 end
+    local tpl = templateFor(url)
+    if type(tpl) ~= "table" then return 0 end
+    local merged = 0
+    for k, v in pairs(tpl) do
+        if decoded[k] == nil and v ~= nil then
+            decoded[k] = deepCopy(v)
+            merged = merged + 1
+        end
+    end
+    return merged
+end
+
+local function synthesizeFields(decoded, url)
+    if not CONFIG.templateMerge then return 0 end
+    if decoded.ok ~= true then return 0 end
+    local low = tostring(url or ""):lower()
+    if not (low:find("auth", 1, true) or low:find("login", 1, true) or low:find("session", 1, true)
+        or low:find("activate", 1, true) or low:find("token", 1, true)) then return 0 end
+    local added = 0
+    if decoded.session == nil and decoded.sid == nil and decoded.sessionId == nil then
+        decoded.session = randStr(ALNUM, 32); added = added + 1
+    end
+    if decoded.token == nil and decoded.access_token == nil and decoded.accessToken == nil then
+        decoded.token = randStr(HEXCH, 32); added = added + 1
+    end
+    if decoded.expires == nil and decoded.expiresAt == nil and decoded.expires_at == nil
+        and decoded.expiry == nil and decoded.expiration == nil then
+        decoded.expires = os.time() + 86400; added = added + 1
+    end
+    return added
+end
+
+local function deriveJsonSpoof(decoded, url)
     local changed = false
     local now = os.time()
     local function walk(t)
@@ -296,19 +421,30 @@ local function deriveJsonSpoof(decoded)
     end
     walk(decoded)
     if not changed then return nil end
+    if url then
+        local merged = mergeTemplate(decoded, url)
+        if merged > 0 then
+            log(string.format("  TEMPLATE-MERGE | +%d fields from last success on %s", merged, tostring(pathKeyOf(url))))
+            if tostring(url):lower():find("auth", 1, true) then authMergeSeen = true end
+        end
+        local added = synthesizeFields(decoded, url)
+        if added > 0 then
+            log(string.format("  SYNTH | +%d fields for %s", added, tostring(pathKeyOf(url))))
+        end
+    end
     local ok, encoded = pcall(function() return HttpService:JSONEncode(decoded) end)
     if ok and type(encoded) == "string" then return encoded end
     return nil
 end
 
-local function deriveSpoof(body)
+local function deriveSpoof(body, url)
     if type(body) ~= "string" then return nil end
     local trimmed = body:match("^%s*(.-)%s*$")
     if trimmed == "" then return nil end
 
     local ok, decoded = pcall(function() return HttpService:JSONDecode(trimmed) end)
     if ok and type(decoded) == "table" then
-        return deriveJsonSpoof(decoded)
+        return deriveJsonSpoof(decoded, url)
     end
 
     local lower = trimmed:lower()
@@ -410,8 +546,26 @@ local function processResponse(kind, url, method, res)
     end
     if type(body) ~= "string" then return res end
 
-    local spoofed = deriveSpoof(body)
+    -- a refused payload download after a spoofed login means the gate is server-side
+    if authMergeSeen and not serverGateLogged then
+        local st = isTable and tonumber(res.StatusCode or res.status_code or res.status) or nil
+        local lowBody = body:lower()
+        if st and st >= 400 and (lowBody:find("forbidden", 1, true) or lowBody:find("not allowed", 1, true)
+            or lowBody:find("denied", 1, true)) then
+            serverGateLogged = true
+            log("SERVER-GATE | auth spoofed client-side, but the script body download was refused (status "
+                .. tostring(st) .. "). The server only releases the body to a server-valid key — "
+                .. "no client-side spoof can produce it. Get a real key or wait for a keyless window.")
+        end
+    end
+
+    local spoofed = deriveSpoof(body, url)
     if not spoofed or spoofed == body then
+        local trimmed = body:match("^%s*(.-)%s*$")
+        local okDec, dec = pcall(function() return HttpService:JSONDecode(trimmed) end)
+        if okDec and type(dec) == "table" and looksSuccessful(dec) then
+            rememberTemplate(url, dec)
+        end
         if matchesAuto(url) then
             log("  AUTO-CRACK: response not a recognizable deny (manual rule: KSCT.crack)")
         end
@@ -581,10 +735,12 @@ end
 
 -- executor request globals: request / http_request / <holder>.request ----------
 
+local wrappedContainers = setmetatable({}, { __mode = "k" })
+
 local function wrapRequestFunction(container, key, label)
     local fn = container[key]
     if type(fn) ~= "function" then return false end
-    container[key] = protect(function(options, ...)
+    local wrapper = protect(function(options, ...)
         local va = table.pack(...)
         local opts = type(options) == "table" and options or {}
         local url = opts.Url or opts.url or opts.URL or "?"
@@ -596,6 +752,12 @@ local function wrapRequestFunction(container, key, label)
             return fn(options, table.unpack(va, 1, va.n))
         end, true)
     end)
+    local okSet = pcall(function() container[key] = wrapper end)
+    if not okSet or container[key] ~= wrapper then
+        log("wrap failed: " .. label)
+        return false
+    end
+    wrappedContainers[container] = true
     log("wrapped " .. label)
     HOOKS.request = HOOKS.request + 1
     return true
@@ -617,12 +779,15 @@ local function wrapRequestCallable(tbl, label)
             end, true)
         end))
     end)
-    if ok then HOOKS.request = HOOKS.request + 1 end
+    if ok then
+        HOOKS.request = HOOKS.request + 1
+        wrappedContainers[tbl] = true
+    end
     return ok
 end
 
 local function installRequestHooks()
-    for _, name in ipairs({ "request", "http_request" }) do
+    for _, name in ipairs({ "request", "http_request", "httprequest" }) do
         local holder = env
         local v = env[name]
         if v == nil then holder = _G; v = _G[name] end
@@ -635,12 +800,26 @@ local function installRequestHooks()
             wrapRequestCallable(v, name)
         end
     end
-    for _, holderName in ipairs({ "syn", "http", "krnl", "fluxus", "evon", "delta", "wave", "awp",
-                                  "solara", "xeno", "swift", "sirius", "trigon", "argon", "potassium" }) do
+    for _, holderName in ipairs({ "syn", "Synapse", "http", "krnl", "Krnl", "fluxus", "evon", "delta", "wave", "awp",
+                                  "solara", "xeno", "swift", "sirius", "trigon", "argon", "potassium",
+                                  "scriptware", "macsploit", "hydrogen", "Nihon", "sersyn", "ryzen" }) do
         local t = env[holderName]
-        if type(t) == "table" and type(t.request) == "function" then
+        if type(t) == "table" and type(t.request) == "function" and not wrappedContainers[t] then
             wrapRequestFunction(t, "request", holderName .. ".request")
         end
+    end
+    -- unknown executors: any env table exposing .request gets wrapped too
+    local scanOk, scanned = pcall(function()
+        local n = 0
+        for name, t in pairs(env) do
+            if type(t) == "table" and type(t.request) == "function" and not wrappedContainers[t] then
+                if wrapRequestFunction(t, "request", tostring(name) .. ".request") then n = n + 1 end
+            end
+        end
+        return n
+    end)
+    if scanOk and scanned and scanned > 0 then
+        log("dynamic holder scan wrapped " .. tostring(scanned) .. " extra request table(s)")
     end
 end
 
@@ -966,6 +1145,30 @@ env.KSCT = {
         log("telemetry off")
     end,
 
+    state = function()
+        return {
+            templates = templateCount,
+            authMergeSeen = authMergeSeen,
+            serverGate = serverGateLogged,
+            rules = #CONFIG.rules,
+            captures = #captured,
+        }
+    end,
+
+    verbose = function(v)
+        CONFIG.snippetLen = v and 800 or 220
+        log("verbose=" .. tostring(v and true or false) .. " snippetLen=" .. tostring(CONFIG.snippetLen))
+    end,
+
+    diagnose = function()
+        env.KSCT.status()
+        log(string.format("diagnose | templates=%d authMerge=%s serverGate=%s", templateCount,
+            tostring(authMergeSeen), tostring(serverGateLogged)))
+        if serverGateLogged then
+            log("diagnose | server-side gate: body needs a server-valid key; client spoof cannot supply it")
+        end
+    end,
+
     crack = function(match, body, method)
         env.KSCT.addRule(match, body, method)
         CONFIG.spoof = true
@@ -993,5 +1196,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.2 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.3 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")

@@ -116,6 +116,38 @@ local res14 = G.request({ Url = "https://eu1-roblox-auth.luarmor.net/check_key?k
 local ok14, t14 = pcall(function() return MOCK.HttpService:JSONDecode(res14.Body) end)
 check("T14 LuaArmor TIME_ERROR -> KEY_VALID", ok14 and t14.code == "KEY_VALID", res14.Body)
 
+-- T15: success shape remembered, then merged into a later flipped deny
+MOCK.routes["https://auth.xenith.test/v1/auth"] = {
+    body = '{"ok":true,"session":"SESS-1","hash":"abc123","order":[2,1],"block":8192,"token":"tok.1","expires":null,"relaunch":0}',
+}
+local res15a = G.request({ Url = "https://auth.xenith.test/v1/auth", Method = "POST", Body = "{}" })
+local ok15a, t15a = pcall(function() return MOCK.HttpService:JSONDecode(res15a.Body) end)
+check("T15a success response passes unchanged + recorded", ok15a and t15a.ok == true and t15a.session == "SESS-1", res15a.Body)
+MOCK.routes["https://auth.xenith.test/v1/auth"] = {
+    body = '{"ok":false,"reason":"invalid_key","message":"That key does not exist. Check for typos."}',
+}
+local res15b = G.request({ Url = "https://auth.xenith.test/v1/auth", Method = "POST", Body = "{}" })
+local ok15b, t15b = pcall(function() return MOCK.HttpService:JSONDecode(res15b.Body) end)
+check("T15b flipped deny gets ok=true + session/hash/order/token from template",
+    ok15b and t15b.ok == true and t15b.session == "SESS-1" and t15b.hash == "abc123"
+    and type(t15b.order) == "table" and t15b.token == "tok.1", res15b.Body)
+check("T15b reason/message -> valid, expires synthesized", ok15b and t15b.reason == "valid"
+    and t15b.message == "valid" and type(t15b.expires) == "number", res15b.Body)
+
+-- T16: unknown executor holder table discovered by dynamic scan
+MOCK.routes["https://dyn.test/key/validate"] = { body = '{"valid":false}' }
+local res16 = G.mysterylib.request({ Url = "https://dyn.test/key/validate", Method = "POST", Body = "x" })
+local ok16, t16 = pcall(function() return MOCK.HttpService:JSONDecode(res16.Body) end)
+check("T16 dynamic holder table wrapped + flipped", ok16 and t16.valid == true, res16.Body)
+
+-- T17: refused payload download after spoofed auth -> SERVER-GATE detected
+MOCK.routes["https://auth.xenith.test/v1/body/axon/abc/def?t=x"] = {
+    status = 403,
+    body = '{"ok":false,"reason":"forbidden","message":"You are not allowed to access this."}',
+}
+local res17 = G.request({ Url = "https://auth.xenith.test/v1/body/axon/abc/def?t=x", Method = "GET" })
+check("T17 server gate flagged after refused body download", KSCT.state().serverGate == true, tostring(KSCT.state().serverGate))
+
 -- summary
 KSCT.status()
 if failures == 0 then

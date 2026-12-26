@@ -254,9 +254,20 @@ genv.writefile = writefile
 genv.appendfile = appendfile
 genv.readfile = readfile
 genv.isfile = isfile
+local function tableResponse(url)
+    local r = MOCK.routes[url]
+    local body = routeFor(url)
+    return { Success = true, StatusCode = (r and r.status) or 200, StatusMessage = "OK", Headers = {}, Body = body }
+end
 genv.request = function(options)
     local url = options.Url or options.url
-    return { Success = true, StatusCode = 200, StatusMessage = "OK", Headers = {}, Body = routeFor(url) }
+    return tableResponse(url)
 end
 genv.http_request = genv.request
 genv.syn = { request = genv.request }
+genv.mysterylib = {
+    request = function(options)
+        local url = options.Url or options.url
+        return tableResponse(url)
+    end,
+}

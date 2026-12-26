@@ -41,6 +41,15 @@ executor provides it.
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
 
+## v4.3 — success templates, dynamic holders, server-gate detector
+
+- success templates: every good JSON reply is remembered per endpoint path; when a deny is flipped, missing fields are merged from the remembered shape (`TEMPLATE-MERGE | +N fields`) so loaders that read `session` / `hash` / `order` / `token` after the flip keep going
+- `SYNTH` fills session/token/expires on auth-style replies when no template exists
+- dynamic holder scan: any `getgenv()` table exposing `.request` gets wrapped (unknown executors); `httprequest`, `Krnl`, `Synapse`, `scriptware` added
+- deny vocabulary: "does not exist", "not found", "forbidden", "revoked", "suspended", ...
+- `SERVER-GATE` line when the payload download is refused after a spoofed login: the body is server-keyed, client spoof cannot supply it
+- `KSCT.state()`, `KSCT.diagnose()`, `KSCT.verbose(true)` (800-char log snippets)
+
 ## v4.2 — LuaArmor / Pistonware gate
 
 - `code`/`status`/`result` values shaped `KEY_*` (KEY_INVALID, KEY_EXPIRED, KEY_HWID_LOCKED, ...) are flipped to `KEY_VALID`; other `*_ERROR` codes in `code` flip too, so LuaArmor `check_key` responses pass the gate.
