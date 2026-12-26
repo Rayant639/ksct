@@ -1,8 +1,8 @@
-# KSCT v4.10 — universal key-system cracker (loadstring-hosted)
+# KSCT v4.11 — universal key-system cracker (loadstring-hosted)
 
 Hosted protected build of `ksct.lua` — the Roblox executor key-gate cracker + payload
-capture + automatic key doer + Rayfield GUI, a mirror-fallback loader and an
-executor-side fieldtest.
+capture + automatic key doer + Rayfield GUI + external helper bridge for browser-only
+gates, a mirror-fallback loader and an executor-side fieldtest.
 
 > **Proprietary.** Copyright (c) 2026 Rayant639. All rights reserved. The published
 > `ksct.lua` is an encrypted/protected build — the readable source is private and is
@@ -40,7 +40,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Rayant639/ksct/main/l
 | execution sink | `loadstring`/`loadfile`/`dofile` payloads -> `ksct_payload_N.lua` | `CAPTURE #N ...` |
 | key memory | a real key seen in a request body (JSON or form) is stored per host and injected into later blank-key bodies | `KEY-MEMORY ...` |
 | persistent memory | auto rules, templates, key format and remembered keys saved to `ksct_memory.json`, restored on next run | `MEMORY ...` |
-| automatic key doer | key links (Linkvertise, Rekonise, sub2unlock/sub4unlock family, lockr, link-unlock, linkunlocker, linkzy, bstlar, boost.ink, shorteners, paste key lists, ...) solved for a real key -> banked + `script_key` injected + clipboard; browser-only gates (LuArmor ads, Work.ink, LootLabs, Panda) handed off to the clipboard | `AUTOKEY ...`, `AUTOKEY-HANDOFF ...` |
+| automatic key doer | key links (Linkvertise, Rekonise, sub2unlock/sub4unlock family, lockr, link-unlock, linkunlocker, linkzy, bstlar, boost.ink, shorteners, paste key lists, ...) solved for a real key -> banked + `script_key` injected + clipboard; browser-only gates (LuArmor ads, Work.ink, LootLabs, Panda) go to the external helper when `CONFIG.helperUrl` is set (POST /solve -> poll /job -> key or destination URL -> chain continues), otherwise handed off to the clipboard | `AUTOKEY ...`, `AUTOKEY-HANDOFF ...` |
 | LuArmor guard | `x.luarmor.net` (payload host) is never spoofed and never gets a rule; poisoned legacy rules pruned on memory load | `LUARMOR-GATE ...`, `MEMORY \| pruned ...` |
 | GUI (Rayfield) | one window, one tab `Auto Key`: paste a key link -> system detected -> `Start` -> live steps stream while the doer runs -> result panel (key / handoff) | `GUI \| ...` |
 
@@ -54,6 +54,59 @@ executor provides it.
 
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
+
+## v4.11 — external helper bridge: browser-only gates solved for real
+
+**Browser-only gates no longer stop at the handoff.** When `CONFIG.helperUrl` is set,
+`KSCT.autokey(url)` sends a handoff gate (Work.ink, LootLabs, LuArmor ads get_key, Panda,
+KeyAuth, any unknown captcha page) to **ksct-helper** — a small external service that
+opens the link in a real browser, lets the gate script run, solves the captcha (CapSolver
+key) or waits for one manual pass, and returns either the **key** or the **destination
+URL**. KSCT then continues the chain exactly like any other solved hop.
+
+```lua
+KSCT.helper("http://192.168.1.20:8787", "KSH-XXXX-XXXX-XXXX-XXXX")  -- URL + licence key
+KSCT.autokey("https://work.ink/ks/...")                              -- gate -> helper -> key
+```
+
+| CONFIG key | default | meaning |
+|---|---|---|
+| `helperUrl` | `""` (off) | ksct-helper base URL, e.g. `http://192.168.1.20:8787` (PC/VPS on your LAN or a public host) |
+| `helperKey` | `""` | licence key (`KSH-...`); empty = helper free tier per IP |
+| `helperWaitSec` | `180` | max seconds to wait for one helper job |
+| `helperPollSec` | `2` | job poll interval |
+
+What happens on a handoff gate with the helper configured:
+
+1. `POST <helperUrl>/solve` `{ url, system }` with `Authorization: Bearer <helperKey>` ->
+   `{ ok, job, plan, remaining }` (401 bad key, 402 expired / quota / free limit)
+2. `GET <helperUrl>/job/<id>` every `helperPollSec` -> `{ status, step, result }`; every
+   `step` line streams into the GUI `Live steps` panel as `Helper: ...`
+3. `result.kind == "key"` -> the key is banked, injected into `script_key` and copied to
+   the clipboard exactly like a solver result
+4. `result.kind == "url"` -> the loop hops to that URL and keeps solving (paste key list,
+   another gate, the final page) up to `autoKeyMaxHops`
+5. helper not configured / unreachable / 401 / 402 / 429 / job failed / timeout -> the
+   classic handoff: link copied to clipboard, reason includes the helper error
+   (`helper: ...`), nothing else changes
+
+`KSCT.helper()` with no arguments returns the current url / key / wait / poll settings.
+`KSCT.helper(url, key)` updates them for the session. The GUI `Detected` panel shows
+"browser-only gate — the external helper solves it automatically" when a helper is set.
+
+**Monetization / licences.** The helper service is sold as licence keys with plans and
+solve quotas (`day`, `week`, `month`, `life`); keys are minted and revoked by the operator
+(`mint`, `revoke`, admin API). Free tier: a few solves per IP per day. Payment is either
+manual key sales or Stripe Checkout (when the helper operator enables it). The helper
+source is a separate private service — it does not live in this repository.
+
+*Ceiling:* the bridge is verified end to end offline (15 new checks: url result continues
+the chain, key result finalized, 402 / 401 / failed / timeout / poll-error fallbacks,
+helper-off path, GUI detect + GUI run; 139 checks total). The helper itself is verified
+against local fixture gates (Work.ink WebSocket protocol port, redirect gate, key-reveal
+page, popup destination) and the full licence/admin API; live third-party captcha pages
+were not exercised from the build machine and can change. CapSolver auto-solve needs a
+solver key — without one the helper waits for one manual captcha pass (`--headed`).
 
 ## v4.10 — Rayfield GUI (one tab, live steps) + protected public build
 
@@ -225,7 +278,7 @@ knobs: `KSCT.config.telemetryBatchLines`, `telemetryBatchBytes`, `telemetryDebou
 ## repo layout
 
 ```
-ksct.lua                      the toolkit (KSCT v4.10), single file, loadstring-hosted — protected build
+ksct.lua                      the toolkit (KSCT v4.11), single file, loadstring-hosted — protected build
 loader.lua                    mirror-fallback loader
 fieldtest/                    real-executor proof: synthetic key-gated loader + fake verify
 LICENSE                       proprietary license — (c) Rayant639, all rights reserved
@@ -233,7 +286,9 @@ README.md
 ```
 
 No source, tests or build scripts live in this repository. The readable master and the
-test suite are kept private; only the protected build is published.
+test suite are kept private; only the protected build is published. The external
+`ksct-helper` service (browser solver + licence server) is a separate private service
+and is not part of this repository.
 
 ## run order in the executor
 
@@ -252,8 +307,10 @@ test suite are kept private; only the protected build is published.
    - obfuscated inline interpreter, no sink call -> `KSCT.dumpGC(512, 20)`.
 4. Server-side key gate (LuArmor V4 / Pistonware, "modules couldn't be loaded"):
    `watch for LUARMOR-GATE`. Then `KSCT.autokey("<ads.luarmor.net get_key link>")`
-   (or copy the link and run `KSCT.autokey()`) -> browser handoff -> after you finish
-   the captcha, copy the key and run `KSCT.autokey()` again to bank + inject it.
+   (or copy the link and run `KSCT.autokey()`). With a helper configured
+   (`KSCT.helper("http://<pc-ip>:8787", "KSH-...")`) the gate is solved by the helper
+   and the key comes back automatically; without one you get the browser handoff ->
+   finish the captcha, copy the key and run `KSCT.autokey()` again to bank + inject it.
 
 ## control surface (getgenv().KSCT)
 
@@ -284,7 +341,8 @@ KSCT.detect(url)                       -- registry id for a URL (linkvertise, re
 KSCT.systems()                         -- full registry: id, kind, label, hosts
 KSCT.bank(key) / KSCT.key() / KSCT.keys()  -- bank a key by hand / last banked key / whole bank
 KSCT.gui()                             -- open (or return) the Rayfield window: one tab, paste link -> Start -> live steps
-KSCT.config                            -- live CONFIG table (fakeKey, autoPatterns, autoKeyMaxHops, ...)
+KSCT.helper(url?, key?)                -- external helper: no args = show url/key/wait/poll; (url, key) = set for this session
+KSCT.config                            -- live CONFIG table (fakeKey, autoPatterns, autoKeyMaxHops, helperUrl, helperKey, ...)
 ```
 
 ## auto-crack rules (what gets flipped)
@@ -312,6 +370,10 @@ KSCT.config                            -- live CONFIG table (fakeKey, autoPatter
   payload) — the flipped body is still not signed with the right key
 - real-money entitlements (Robux spent, purchase receipts) — `UserOwnsGamePassAsync` is
   spoofed, `PromptGamePassPurchaseFinished` / receipt flow is not
+- browser-only gates that need a real browser / captcha (Work.ink, LootLabs, LuArmor ads,
+  Panda) need the external `ksct-helper` service (`CONFIG.helperUrl`); the in-executor
+  Lua does plain HTTP only. Without a captcha solver key the helper waits for one manual
+  captcha pass (`--headed`), and it still hands the link off to the clipboard if it fails
 
 ## source & protection
 
