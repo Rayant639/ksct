@@ -95,6 +95,27 @@ local r11 = game:HttpPost("https://api.keg.gg/v4/validate", "key=xyz")
 local ok11, t11 = pcall(function() return MOCK.HttpService:JSONDecode(r11) end)
 check("T11 HttpPost status->valid, code 403->200", ok11 and t11.status == "valid" and t11.code == 200, tostring(r11))
 
+-- T12: key-cache JSON file returns parseable {"key":...}
+local keyJson = G.readfile("pistonwarekey.json")
+local ok12, t12 = pcall(function() return MOCK.HttpService:JSONDecode(keyJson) end)
+check("T12 key json cache returns {key:...}", ok12 and type(t12) == "table" and t12.key == KSCT.config.fakeKey, tostring(keyJson))
+
+-- T13: LuaArmor check_key response flipped to KEY_VALID
+MOCK.routes["https://eu1-roblox-auth.luarmor.net/check_key?key=X&script_id=Y"] = {
+    body = '{"code":"KEY_INVALID","message":"The provided key is in an invalid format."}',
+}
+local res13 = G.request({ Url = "https://eu1-roblox-auth.luarmor.net/check_key?key=X&script_id=Y", Method = "GET" })
+local ok13, t13 = pcall(function() return MOCK.HttpService:JSONDecode(res13.Body) end)
+check("T13 LuaArmor KEY_INVALID -> KEY_VALID", ok13 and t13.code == "KEY_VALID", res13.Body)
+
+-- T14: LuaArmor TIME_ERROR code also flipped
+MOCK.routes["https://eu1-roblox-auth.luarmor.net/check_key?key=TIME&script_id=Y"] = {
+    body = '{"code":"TIME_ERROR","message":"Client time is invalid."}',
+}
+local res14 = G.request({ Url = "https://eu1-roblox-auth.luarmor.net/check_key?key=TIME&script_id=Y", Method = "GET" })
+local ok14, t14 = pcall(function() return MOCK.HttpService:JSONDecode(res14.Body) end)
+check("T14 LuaArmor TIME_ERROR -> KEY_VALID", ok14 and t14.code == "KEY_VALID", res14.Body)
+
 -- summary
 KSCT.status()
 if failures == 0 then

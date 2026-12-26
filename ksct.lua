@@ -1,6 +1,6 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.1 — key-gate cracker + payload capture + live telemetry
+    KeySystem Crack Toolkit (KSCT) v4.2 — key-gate cracker + payload capture + live telemetry
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -261,7 +261,16 @@ local function deriveJsonSpoof(decoded)
                     end
                 elseif type(v) == "string" then
                     local lv = v:lower()
-                    if isBadWord(lv) then
+                    local up = v:upper()
+                    if (lk == "code" or lk == "status" or lk == "result") and up ~= "KEY_VALID" and up:match("^KEY_") then
+                        -- LuaArmor check_key code (KEY_INVALID, KEY_EXPIRED, KEY_HWID_LOCKED, ...) -> KEY_VALID
+                        t[k] = "KEY_VALID"; changed = true
+                    elseif lk == "code" and up:match("^[A-Z][A-Z0-9_]+$") and up ~= "OK" and up ~= "SUCCESS"
+                        and (up:find("ERROR", 1, true) or up:find("INVALID", 1, true) or up:find("EXPIRED", 1, true)
+                             or up:find("LOCKED", 1, true) or up:find("BANNED", 1, true) or up:find("MISMATCH", 1, true)
+                             or up:find("NOT_FOUND", 1, true) or up:find("DENIED", 1, true) or up:find("FAIL", 1, true)) then
+                        t[k] = "KEY_VALID"; changed = true
+                    elseif isBadWord(lv) then
                         if cls == "pos" then
                             t[k] = booleanish(lv) or "valid"; changed = true
                         elseif cls == "neg" then
@@ -715,7 +724,13 @@ local function installKeyFileHooks()
         local wrapped = protect(function(path)
             local ok, data = pcall(origReadfile, path)
             if ok and type(data) == "string" and #data > 0 then return data end
-            if isKeyPath(path) then return CONFIG.fakeKey end
+            if isKeyPath(path) then
+                if tostring(path):lower():match("%.json$") then
+                    -- key-cache JSON (e.g. pistonwarekey.json: {key=..., saved=...})
+                    return string.format('{"key":"%s","saved":%d}', CONFIG.fakeKey, os.time())
+                end
+                return CONFIG.fakeKey
+            end
             if ok then return data end
             error(data, 0)
         end)
@@ -978,5 +993,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.1 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.2 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")

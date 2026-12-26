@@ -41,6 +41,11 @@ executor provides it.
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
 
+## v4.2 — LuaArmor / Pistonware gate
+
+- `code`/`status`/`result` values shaped `KEY_*` (KEY_INVALID, KEY_EXPIRED, KEY_HWID_LOCKED, ...) are flipped to `KEY_VALID`; other `*_ERROR` codes in `code` flip too, so LuaArmor `check_key` responses pass the gate.
+- key-cache JSON files (e.g. `pistonwarekey.json`) get a valid `{"key":"...","saved":...}` body from the readfile hook, so the loader's saved-key path validates without prompting.
+
 ## live telemetry (v4.1)
 
 KSCT v4.1 posts every `[KSCT]` log line to `CONFIG.telemetryUrls`:
