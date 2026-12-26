@@ -306,6 +306,18 @@ check("T31 restored key is injected again after reload",
         return type(b) == "string" and b:find("XENITH-EEEEE-FFFFF-GGGGG-HHHHH", 1, true) ~= nil
     end)(), tostring(lastBodyFor(kmURL)))
 
+-- T32: logging survives an executor whose os.clock is missing (os without clock, or no os at all)
+local savedOs = os
+os = {}
+local ok32 = pcall(KSCT.log, "no-clock-line")
+os = nil
+local ok32b = pcall(KSCT.log, "no-os-line")
+os = savedOs
+check("T32 log survives os without clock", ok32 == true, tostring(ok32))
+check("T32 log survives missing os", ok32b == true, tostring(ok32b))
+local ok33 = pcall(KSCT.log, "clock-good-line")
+check("T32 log works again once os is back", ok33 == true, tostring(ok33))
+
 -- summary
 KSCT.status()
 if failures == 0 then

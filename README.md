@@ -46,6 +46,14 @@ executor provides it.
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
 
+## v4.7 — crash-proof logging + guarded install stages (the v4.6 stop after "wrapped request")
+
+- v4.6's `log()` called `os.clock()` unguarded for the telemetry batch window; in an executor whose `os` has no usable `clock` that threw right after the first `print`, so the run showed `wrapped request` and died. v4.7 wraps the clock in `safeClock()` (pcall; falls back to one POST per line, v4.3 behaviour, when there is no clock)
+- `log()` can no longer throw: `print`, `appendFile` and the telemetry send each run inside pcall; a telemetry failure prints one `telemetry error (ignored): ...` line and KSCT keeps going
+- the batch window now starts AFTER the POST returns (`telemetryLastFlush` set post-round-trip), so a ~1 s request no longer pushes every next line past the 0.75 s window
+- every install stage runs inside pcall: a broken hook logs `INSTALL-FAIL | <stage> | <error>` and the rest of KSCT still installs and arms
+- `loadMemory()` at startup is pcall-guarded too; `boot v4.7 — installing hooks` is the first console line
+
 ## v4.6 — persistent memory: no more repeating the same cracks
 
 - **key memory**: whenever a request body carries a real key field (`key`, `license_key`, `cdkey`, `serial`, `authkey`, ...) — JSON body or form-encoded — KSCT remembers it per host (`KEY-MEMORY | learned real key for <host> ...`). Later bodies to that host with a blank / placeholder key get the remembered one injected (`KEY-MEMORY | injected remembered key ...`), so a key you typed once keeps working without re-entering it
@@ -104,7 +112,7 @@ ksct.lua                      the toolkit (KSCT v4), single file, loadstring-hos
 loader.lua                    mirror-fallback loader
 fieldtest/                    real-executor proof: synthetic key-gated loader + fake verify
 tests/mock_executor.lua       offline mock executor (luau CLI) — hookfunction, HttpService, fs
-tests/tests.lua               57 assertions across all four gates + v4.3/v4.4/v4.5/v4.6 extras
+tests/tests.lua               60 assertions across all four gates + v4.3/v4.4/v4.5/v4.6/v4.7 extras
 tests/run_tests.py            concatenates mock + ksct + tests, runs luau CLI, exit 0 = ALL PASS
 README.md
 ```

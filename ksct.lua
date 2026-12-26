@@ -1,7 +1,8 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.6 — key-gate cracker + payload capture + live telemetry + success templates
+    KeySystem Crack Toolkit (KSCT) v4.7 — key-gate cracker + payload capture + live telemetry + success templates
     + multi-format bodies + key-format inference + keyless-window watcher + batched telemetry + persistent memory
+    + crash-proof logging (safe clock, guarded install stages)
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -108,6 +109,15 @@ local telemetryQueue = {}
 local telemetryQueueBytes = 0
 local telemetryLastFlush = -1e9
 
+-- the clock is optional: some executors ship an os table without os.clock (or
+-- no usable os at all). never touch it bare — a throw here kills the whole script
+-- right after the first print.
+local function safeClock()
+    local ok, v = pcall(function() return os.clock() end)
+    if ok and type(v) == "number" then return v end
+    return nil
+end
+
 local function telemetryPost(batch)
     local urls = CONFIG.telemetryUrls
     if type(urls) ~= "table" or #urls == 0 or type(rawRequestFn) ~= "function" then return end
@@ -122,8 +132,10 @@ local function telemetryFlush()
     local batch = table.concat(telemetryQueue, "\n")
     telemetryQueue = {}
     telemetryQueueBytes = 0
-    telemetryLastFlush = os.clock()
     telemetryPost(batch)
+    -- window starts AFTER the POST returns: a ~1 s round trip must not blow the
+    -- flush window and turn batching back into one POST per line
+    telemetryLastFlush = safeClock() or 0
 end
 
 -- lines are queued and sent as ONE batched POST from the calling thread: no
@@ -136,14 +148,19 @@ local function telemetrySend(line)
     local body = tostring(line)
     telemetryQueue[#telemetryQueue + 1] = body
     telemetryQueueBytes = telemetryQueueBytes + #body + 1
-    if #telemetryQueue >= (CONFIG.telemetryBatchLines or 12)
-        or telemetryQueueBytes >= (CONFIG.telemetryBatchBytes or 3000)
-        or (os.clock() - telemetryLastFlush) >= (CONFIG.telemetryFlushSec or 0.75) then
-        telemetryFlush()
+    local now = safeClock()
+    local due
+    if now == nil then
+        due = true   -- no usable clock: send every line, like v4.3 did
+    else
+        due = #telemetryQueue >= (CONFIG.telemetryBatchLines or 12)
+            or telemetryQueueBytes >= (CONFIG.telemetryBatchBytes or 3000)
+            or (now - telemetryLastFlush) >= (CONFIG.telemetryFlushSec or 0.75)
     end
+    if due then telemetryFlush() end
     -- trailing lines (e.g. "armed"): debounce flush when the task lib exists
     if type(task) == "table" and type(task.delay) == "function" then
-        pcall(task.delay, 1.0, telemetryFlush)
+        pcall(task.delay, 1.0, function() pcall(telemetryFlush) end)
     end
 end
 
@@ -166,11 +183,17 @@ local function appendFile(path, text)
     end
 end
 
+local telemetryWarned = false
+
 local function log(line)
     line = tostring(line)
-    print("[KSCT] " .. line)
-    appendFile(CONFIG.logFile, line .. "\n")
-    telemetrySend(line)
+    pcall(print, "[KSCT] " .. line)
+    pcall(appendFile, CONFIG.logFile, line .. "\n")
+    local ok, err = pcall(telemetrySend, line)
+    if not ok and not telemetryWarned then
+        telemetryWarned = true
+        pcall(print, "[KSCT] telemetry error (ignored): " .. tostring(err))
+    end
 end
 
 local function snippet(value, maxLen)
@@ -1701,21 +1724,37 @@ local function loadMemory()
     return addedRules, addedTemplates
 end
 
-local restoredRules, restoredTemplates = loadMemory()
+local okRestore, restoredRules, restoredTemplates = pcall(loadMemory)
+if not okRestore then
+    log("MEMORY | load failed: " .. tostring(restoredRules))
+    restoredRules, restoredTemplates = 0, 0
+end
 if restoredRules > 0 or restoredTemplates > 0 then
     log(string.format("MEMORY | restored %d rules, %d templates, %d remembered keys from %s",
         restoredRules, restoredTemplates, keyMemoryCount(), CONFIG.memoryFile))
 end
 
 -- install everything -------------------------------------------------------------
+-- every stage runs inside pcall: one broken hook must not kill the rest of KSCT.
+-- a failing stage logs INSTALL-FAIL with the error and the script still arms.
 
-installGameHttpHooks()
-installGameHttpIndexFallback()
-installHttpServiceHooks()
-installRequestHooks()
-installOwnershipHooks()
-installKeyFileHooks()
-installSinkHooks()
+log("boot v4.7 — installing hooks")
+
+local installStages = {
+    { "gameHttpHooks", installGameHttpHooks },
+    { "gameHttpIndexFallback", installGameHttpIndexFallback },
+    { "httpServiceHooks", installHttpServiceHooks },
+    { "requestHooks", installRequestHooks },
+    { "ownershipHooks", installOwnershipHooks },
+    { "keyFileHooks", installKeyFileHooks },
+    { "sinkHooks", installSinkHooks },
+}
+for _, stage in ipairs(installStages) do
+    local ok, err = pcall(stage[2])
+    if not ok then
+        log("INSTALL-FAIL | " .. stage[1] .. " | " .. tostring(err))
+    end
+end
 
 -- control surface ----------------------------------------------------------------
 
@@ -1879,5 +1918,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.6 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.7 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")
