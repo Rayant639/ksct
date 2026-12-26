@@ -44,6 +44,12 @@ executor provides it.
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
 
+## v4.5 — batched synchronous telemetry (v4.4 async send could drop lines)
+
+- v4.4 sent each line from `task.spawn`; in the real executor that produced zero deliveries. v4.5 goes back to sending from the calling thread, but batches: log lines are queued and posted as ONE message every `telemetryFlushSec` (0.75 s) / 12 lines / 3000 bytes, first line right away
+- `task.delay(1.0, flush)` debounce flushes trailing lines ("armed", "SERVER-GATE", ...) when the task library exists
+- knobs: `CONFIG.telemetryBatchLines`, `telemetryBatchBytes`, `telemetryFlushSec`
+
 ## v4.4 — more body shapes, key-format inference, keyless-window watcher, faster logs
 
 - body shapes beyond JSON/plain are now flipped too: form-encoded (`valid=false&status=invalid`), XML/HTML (element text + attributes), tiny Lua tables (`return {valid=false, code="KEY_INVALID"}`), base64-wrapped JSON or word (decoded, flipped, re-encoded)
@@ -51,7 +57,7 @@ After the first flipped response, a replay rule for that endpoint is installed
 - keyless-window watcher: a captured loader that names its `api` + `project` (xenith-style config) triggers `GET <api>/v1/public/rotations/<project>`; logs `ROTATION | ...` and `KEYLESS-WINDOW | <name> is OPEN NOW ...`; manual: `KSCT.rotationCheck(api, project)`
 - ownership gates widened: `PlayerOwnsBundle`, `UserOwnsItem`, `UserOwnsAsset`, `UserHasBadge`, `GetRoleInGroup` → `"Owner"`
 - key-file vocabulary widened: `session`, `hwid`, `whitelist`, `credential` (xenith's `xenith/<id>.body.txt` cache stays untouched)
-- telemetry: dead localhost bridge removed from defaults (ntfy only), lines posted from `task.spawn` when available so logging no longer blocks the run; `telemetryAsync = false` for the old synchronous path
+- telemetry: dead localhost bridge removed from defaults (ntfy only); see v4.5 for the batched send
 
 ## v4.3 — success templates, dynamic holders, server-gate detector
 
@@ -74,11 +80,13 @@ KSCT v4.1 posts every `[KSCT]` log line to `CONFIG.telemetryUrls`:
 - `https://ntfy.sh/ksct-de1a391041a7` — public ntfy topic, poll with `GET https://ntfy.sh/ksct-de1a391041a7/json?poll=1`
 
 v4.4: the localhost bridge is no longer a default (executor sandboxes cannot reach
-loopback, so it only added a dead POST per line) and sends run from `task.spawn`
-when the executor exposes it — logging no longer blocks the target script.
+loopback, so it only added a dead POST per line).
+v4.5: lines are queued and sent as ONE batched POST from the calling thread when
+the queue hits 12 lines / 3000 bytes / 0.75 s (first line goes out immediately).
+A multi-line message is the log lines joined with newlines.
 
 turn it off: `KSCT.telemetryOff()`; redirect: `KSCT.telemetry("https://...")`;
-sync mode: `KSCT.config.telemetryAsync = false`.
+batch knobs: `KSCT.config.telemetryBatchLines`, `telemetryBatchBytes`, `telemetryFlushSec`.
 
 ## repo layout
 
@@ -87,7 +95,7 @@ ksct.lua                      the toolkit (KSCT v4), single file, loadstring-hos
 loader.lua                    mirror-fallback loader
 fieldtest/                    real-executor proof: synthetic key-gated loader + fake verify
 tests/mock_executor.lua       offline mock executor (luau CLI) — hookfunction, HttpService, fs
-tests/tests.lua               47 assertions across all four gates + v4.3/v4.4 extras
+tests/tests.lua               49 assertions across all four gates + v4.3/v4.4/v4.5 extras
 tests/run_tests.py            concatenates mock + ksct + tests, runs luau CLI, exit 0 = ALL PASS
 README.md
 ```

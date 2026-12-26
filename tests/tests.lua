@@ -239,6 +239,25 @@ check("T26 xenith body cache path untouched", G.isfile("xenith/abcdef.body.txt")
 local tl = KSCT.config.telemetryUrls
 check("T27 telemetry defaults = ntfy only", #tl == 1 and tl[1] == "https://ntfy.sh/ksct-de1a391041a7", tostring(tl[1]))
 
+-- T28: telemetry batches: lines queue, then one synchronous flush posts the batch
+local function ntfyCalls()
+    local n = 0
+    for _, u in ipairs(MOCK.calls) do
+        if u == "https://ntfy.sh/ksct-de1a391041a7" then n = n + 1 end
+    end
+    return n
+end
+KSCT.config.telemetryFlushSec = 9999
+local before28 = ntfyCalls()
+KSCT.log("batch-a")
+KSCT.log("batch-b")
+check("T28 lines queue without a flush", ntfyCalls() == before28, tostring(ntfyCalls() - before28))
+KSCT.config.telemetryFlushSec = 0
+KSCT.log("batch-c")
+check("T28 forced flush posts one synchronous batch", ntfyCalls() == before28 + 1,
+    tostring(ntfyCalls() - before28))
+KSCT.config.telemetryFlushSec = 0.75
+
 -- summary
 KSCT.status()
 if failures == 0 then

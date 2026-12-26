@@ -1,7 +1,7 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.4 — key-gate cracker + payload capture + live telemetry + success templates
-    + multi-format bodies + key-format inference + keyless-window watcher
+    KeySystem Crack Toolkit (KSCT) v4.5 — key-gate cracker + payload capture + live telemetry + success templates
+    + multi-format bodies + key-format inference + keyless-window watcher + batched telemetry
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -65,7 +65,9 @@ local CONFIG = {
     extraFormats      = true,        -- also flip form-encoded, XML/HTML, tiny Lua-table and base64 bodies
     keylessWatch      = true,        -- loader names its api + project -> poll /v1/public/rotations/<project>
     rotationPollSec   = 120,         -- min seconds between rotation probes for the same url
-    telemetryAsync    = true,        -- send telemetry from a spawned thread when task.spawn exists
+    telemetryBatchLines = 12,        -- flush the telemetry queue after this many lines
+    telemetryBatchBytes = 3000,      -- or this many bytes (ntfy message cap is ~4 KB)
+    telemetryFlushSec = 0.75,        -- or when this long since the last flush
     suggest           = true,        -- log candidate spoof bodies
     snippetLen        = 220,
     autoPatterns      = { "verify", "validate", "checkkey", "check_key", "/key/", "key=", "?key",
@@ -99,27 +101,47 @@ do
 end
 
 local telemetrySent = 0
-local canSpawn = type(task) == "table" and type(task.spawn) == "function"
+local telemetryQueue = {}
+local telemetryQueueBytes = 0
+local telemetryLastFlush = -1e9
 
-local function telemetryPost(body)
-    for _, url in ipairs(CONFIG.telemetryUrls) do
-        pcall(rawRequestFn, { Url = url, Method = "POST", Body = body,
+local function telemetryPost(batch)
+    local urls = CONFIG.telemetryUrls
+    if type(urls) ~= "table" or #urls == 0 or type(rawRequestFn) ~= "function" then return end
+    for _, url in ipairs(urls) do
+        pcall(rawRequestFn, { Url = url, Method = "POST", Body = batch,
                               Headers = { ["Content-Type"] = "text/plain" } })
     end
 end
 
+local function telemetryFlush()
+    if #telemetryQueue == 0 then return end
+    local batch = table.concat(telemetryQueue, "\n")
+    telemetryQueue = {}
+    telemetryQueueBytes = 0
+    telemetryLastFlush = os.clock()
+    telemetryPost(batch)
+end
+
+-- lines are queued and sent as ONE batched POST from the calling thread: no
+-- spawned thread ever touches the request function, so nothing can be dropped
 local function telemetrySend(line)
     local urls = CONFIG.telemetryUrls
     if type(urls) ~= "table" or #urls == 0 or type(rawRequestFn) ~= "function" then return end
     if telemetrySent >= 500 then return end
     telemetrySent = telemetrySent + 1
     local body = tostring(line)
-    if CONFIG.telemetryAsync and canSpawn then
-        -- fire-and-forget: a log line never blocks the target script on a round trip
-        pcall(task.spawn, function() telemetryPost(body) end)
-        return
+    telemetryQueue[#telemetryQueue + 1] = body
+    telemetryQueueBytes = telemetryQueueBytes + #body + 1
+    if #telemetryQueue >= (CONFIG.telemetryBatchLines or 12)
+        or telemetryQueueBytes >= (CONFIG.telemetryBatchBytes or 3000)
+        or (os.clock() - telemetryLastFlush) >= (CONFIG.telemetryFlushSec or 0.75) then
+        telemetryFlush()
     end
-    telemetryPost(body)
+    -- trailing lines (e.g. "armed"): debounce flush when the task lib exists
+    if type(task) == "table" and type(task.delay) == "function" then
+        pcall(task.delay, 1.0, telemetryFlush)
+    end
 end
 
 -- io / logging --------------------------------------------------------------
@@ -1596,5 +1618,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.4 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.5 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")
