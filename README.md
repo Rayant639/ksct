@@ -27,7 +27,10 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Rayant639/ksct/main/l
 | HTTP 403 / raised error on a key-ish URL | answered `"true"` instead of dying | `AUTO-CRACK-ERR ... -> "true"` |
 | gamepass / asset / badge | `UserOwnsGamePassAsync`, `PlayerOwnsAsset`, `UserHasBadgeAsync` -> true | `hooked ...` |
 | group gate | `Player:IsInGroup` -> true, `GetRankInGroup` -> 255 (`__namecall`) | `status ... namecall=1` |
-| key cache file | `isfile`/`readfile` on `key`/`licen`/`token`/`auth` paths -> true / placeholder key | `hooked isfile`, `hooked readfile` |
+| key cache file | `isfile`/`readfile` on `key`/`licen`/`token`/`auth`/`session`/`hwid`/`whitelist`/`credential` paths -> true / placeholder key | `hooked isfile`, `hooked readfile` |
+| non-JSON bodies | form-encoded, XML/HTML tags + attributes, tiny Lua tables, base64-wrapped JSON/word | `AUTO-CRACK ...` |
+| key format | server says "invalid format" -> template from message or host -> `fakeKey` regenerated | `KEYFORMAT ...` |
+| keyless window | loader config `api` + `project` -> `GET /v1/public/rotations/<project>` | `ROTATION ...`, `KEYLESS-WINDOW ...` |
 | execution sink | `loadstring`/`loadfile`/`dofile` payloads -> `ksct_payload_N.lua` | `CAPTURE #N ...` |
 
 Hooked HTTP entry points: `game:HttpGet`, `game:HttpGetAsync`, `game:HttpPost`,
@@ -40,6 +43,15 @@ executor provides it.
 
 After the first flipped response, a replay rule for that endpoint is installed
 (`SPOOF ...` on later calls, no network needed).
+
+## v4.4 — more body shapes, key-format inference, keyless-window watcher, faster logs
+
+- body shapes beyond JSON/plain are now flipped too: form-encoded (`valid=false&status=invalid`), XML/HTML (element text + attributes), tiny Lua tables (`return {valid=false, code="KEY_INVALID"}`), base64-wrapped JSON or word (decoded, flipped, re-encoded)
+- key-format inference: when the server replies "invalid format" (any language in the hint list), KSCT learns a template — from an example in the message (`XENITH-XXXXX-XXXXX-XXXXX-XXXXX`) or derived from the host (`novagate-auth.test` → `NOVAGATE-XXXXX-XXXXX-XXXXX-XXXXX`) — and regenerates `CONFIG.fakeKey` in that shape; `KEYFORMAT | template=... -> fakeKey=...`
+- keyless-window watcher: a captured loader that names its `api` + `project` (xenith-style config) triggers `GET <api>/v1/public/rotations/<project>`; logs `ROTATION | ...` and `KEYLESS-WINDOW | <name> is OPEN NOW ...`; manual: `KSCT.rotationCheck(api, project)`
+- ownership gates widened: `PlayerOwnsBundle`, `UserOwnsItem`, `UserOwnsAsset`, `UserHasBadge`, `GetRoleInGroup` → `"Owner"`
+- key-file vocabulary widened: `session`, `hwid`, `whitelist`, `credential` (xenith's `xenith/<id>.body.txt` cache stays untouched)
+- telemetry: dead localhost bridge removed from defaults (ntfy only), lines posted from `task.spawn` when available so logging no longer blocks the run; `telemetryAsync = false` for the old synchronous path
 
 ## v4.3 — success templates, dynamic holders, server-gate detector
 
@@ -59,10 +71,14 @@ After the first flipped response, a replay rule for that endpoint is installed
 
 KSCT v4.1 posts every `[KSCT]` log line to `CONFIG.telemetryUrls`:
 
-- `http://127.0.0.1:8787/log` — local bridge: run `python bridge/live_server.py`, it appends to `bridge/live.log`
 - `https://ntfy.sh/ksct-de1a391041a7` — public ntfy topic, poll with `GET https://ntfy.sh/ksct-de1a391041a7/json?poll=1`
 
-turn it off: `KSCT.telemetryOff()`; redirect: `KSCT.telemetry("https://...")`.
+v4.4: the localhost bridge is no longer a default (executor sandboxes cannot reach
+loopback, so it only added a dead POST per line) and sends run from `task.spawn`
+when the executor exposes it — logging no longer blocks the target script.
+
+turn it off: `KSCT.telemetryOff()`; redirect: `KSCT.telemetry("https://...")`;
+sync mode: `KSCT.config.telemetryAsync = false`.
 
 ## repo layout
 
@@ -71,7 +87,7 @@ ksct.lua                      the toolkit (KSCT v4), single file, loadstring-hos
 loader.lua                    mirror-fallback loader
 fieldtest/                    real-executor proof: synthetic key-gated loader + fake verify
 tests/mock_executor.lua       offline mock executor (luau CLI) — hookfunction, HttpService, fs
-tests/tests.lua               22 assertions across all four gates
+tests/tests.lua               47 assertions across all four gates + v4.3/v4.4 extras
 tests/run_tests.py            concatenates mock + ksct + tests, runs luau CLI, exit 0 = ALL PASS
 README.md
 ```
@@ -104,6 +120,8 @@ KSCT.setKeyFiles(false)                -- toggle isfile/readfile spoof
 KSCT.runCaptured(n) / KSCT.listCaptured()
 KSCT.dumpGC(minLen, limit)             -- dump big strings out of the gc (embedded payloads)
 KSCT.scan(source, label) / KSCT.scanFile(path)
+KSCT.rotationCheck(api, project)       -- probe /v1/public/rotations/<project> now
+KSCT.setKeyFormat("PREFIX-XXXXX-XXXXX-XXXXX-XXXXX")  -- force a fake-key template
 KSCT.config                            -- live CONFIG table (fakeKey, autoPatterns, ...)
 ```
 

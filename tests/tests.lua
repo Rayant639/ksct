@@ -148,6 +148,97 @@ MOCK.routes["https://auth.xenith.test/v1/body/axon/abc/def?t=x"] = {
 local res17 = G.request({ Url = "https://auth.xenith.test/v1/body/axon/abc/def?t=x", Method = "GET" })
 check("T17 server gate flagged after refused body download", KSCT.state().serverGate == true, tostring(KSCT.state().serverGate))
 
+-- T18: form-encoded response field flip
+MOCK.routes["https://form.test/check"] = { body = "valid=false&key=abc&status=invalid&expired=true" }
+local r18 = game:HttpGet("https://form.test/check")
+check("T18 form-encoded flip", r18 == "valid=true&key=abc&status=valid&expired=false", tostring(r18))
+
+-- T19: XML body flip (element text + attribute)
+MOCK.routes["https://xml.test/verify"] = {
+    body = '<reply><valid>false</valid><status>invalid</status><expired>true</expired><item foo="bar"/></reply>',
+}
+local r19 = game:HttpGet("https://xml.test/verify")
+check("T19 XML element flip",
+    r19 == '<reply><valid>true</valid><status>valid</status><expired>false</expired><item foo="bar"/></reply>',
+    tostring(r19))
+MOCK.routes["https://xmlflag.test/attr"] = { body = '<reply valid="false" status="invalid"></reply>' }
+local r19b = game:HttpGet("https://xmlflag.test/attr")
+check("T19b XML attribute flip", r19b == '<reply valid="true" status="valid"></reply>', tostring(r19b))
+
+-- T20: base64-wrapped JSON and base64 plain word
+MOCK.routes["https://b64.test/check"] = { body = "eyJ2YWxpZCI6ZmFsc2V9" }
+local r20 = game:HttpGet("https://b64.test/check")
+check("T20 base64 JSON flip", r20 == "eyJ2YWxpZCI6dHJ1ZX0=", tostring(r20))
+MOCK.routes["https://b64.test/plain"] = { body = "ZmFsc2U=" }
+local r20b = game:HttpGet("https://b64.test/plain")
+check("T20b base64 plain word flip", r20b == "dHJ1ZQ==", tostring(r20b))
+
+-- T21: tiny Lua-table body flip
+MOCK.routes["https://lua.test/config"] = {
+    body = 'return {valid=false, expired=true, code="KEY_INVALID", tries=0}',
+}
+local r21 = game:HttpGet("https://lua.test/config")
+check("T21 Lua table flip",
+    r21 == 'return {valid=true, expired=false, code="KEY_VALID", tries=0}', tostring(r21))
+
+-- T22: key format learned from error message template
+MOCK.routes["https://foo-auth.test/v1/checkkey"] = {
+    body = '{"code":"KEY_INVALID","message":"The provided key is in an invalid format. Example: XENITH-XXXXX-XXXXX-XXXXX-XXXXX"}',
+}
+local res22 = G.request({ Url = "https://foo-auth.test/v1/checkkey", Method = "POST", Body = "{}" })
+local ok22, t22 = pcall(function() return MOCK.HttpService:JSONDecode(res22.Body) end)
+check("T22 format-message deny flips to KEY_VALID", ok22 and t22.code == "KEY_VALID", res22.Body)
+check("T22 fakeKey learned XENITH template",
+    tostring(KSCT.config.fakeKey):match("^XENITH%-[A-Z0-9]+%-[A-Z0-9]+%-[A-Z0-9]+%-[A-Z0-9]+$") ~= nil,
+    tostring(KSCT.config.fakeKey))
+
+-- T22b: key format derived from the host when the message only says "invalid format"
+MOCK.routes["https://novagate-auth.test/v1/gate"] = {
+    body = '{"ok":false,"message":"key format is invalid"}',
+}
+local res22b = G.request({ Url = "https://novagate-auth.test/v1/gate", Method = "POST", Body = "{}" })
+local ok22b, t22b = pcall(function() return MOCK.HttpService:JSONDecode(res22b.Body) end)
+check("T22b host-derived key format", ok22b and t22b.ok == true
+    and tostring(KSCT.config.fakeKey):match("^NOVAGATE%-[A-Z0-9]+%-[A-Z0-9]+%-[A-Z0-9]+%-[A-Z0-9]+$") ~= nil,
+    tostring(KSCT.config.fakeKey))
+
+-- T23: keyless rotation window parsed + open flag
+local nowS = os.time()
+MOCK.routes["https://rot.test/v1/public/rotations/demo"] = {
+    body = string.format('{"serverNow":%d,"featured":{"name":"Steal an Egg","gameId":107778070777162,"startsAt":%d,"endsAt":%d,"status":"active"},"next":null}',
+        nowS * 1000, (nowS - 600) * 1000, (nowS + 3600) * 1000),
+}
+local st23 = KSCT.rotationCheck("https://rot.test", "demo")
+check("T23 rotation window parsed + open flag", type(st23) == "table" and st23.featuredOpen == true
+    and st23.featured ~= nil and st23.featured.name == "Steal an Egg", tostring(st23))
+
+-- T24: captured loader source sniffs api+project and probes the rotation endpoint
+MOCK.routes["https://rot.test/v1/public/rotations/sniffproj"] = { body = '{"serverNow":1,"featured":null,"next":null}' }
+local ch24 = G.loadstring('local c={api="https://rot.test",project="sniffproj",script="abc123"} return c', "=loader")
+local hit24 = false
+for _, u in ipairs(MOCK.calls) do
+    if u == "https://rot.test/v1/public/rotations/sniffproj" then hit24 = true end
+end
+check("T24 loader sniff + rotation probe", ch24 ~= nil and ch24().project == "sniffproj" and hit24,
+    "hit=" .. tostring(hit24))
+
+-- T25: added ownership gates
+local pb = MOCK.MarketplaceService:PlayerOwnsBundle(1, 2)
+check("T25 PlayerOwnsBundle -> true", pb == true, tostring(pb))
+local hb2 = MOCK.BadgeService:UserHasBadge(1, 2)
+check("T25 UserHasBadge -> true", hb2 == true, tostring(hb2))
+
+-- T26: wider key-file vocabulary, xenith cache paths left alone
+check("T26 isfile(my_session.json) -> true", G.isfile("my_session.json") == true, tostring(G.isfile("my_session.json")))
+check("T26 readfile(whitelist.txt) -> fake key", G.readfile("whitelist.txt") == KSCT.config.fakeKey,
+    tostring(G.readfile("whitelist.txt")))
+check("T26 xenith body cache path untouched", G.isfile("xenith/abcdef.body.txt") == false,
+    tostring(G.isfile("xenith/abcdef.body.txt")))
+
+-- T27: dead localhost bridge is gone from the telemetry defaults
+local tl = KSCT.config.telemetryUrls
+check("T27 telemetry defaults = ntfy only", #tl == 1 and tl[1] == "https://ntfy.sh/ksct-de1a391041a7", tostring(tl[1]))
+
 -- summary
 KSCT.status()
 if failures == 0 then
